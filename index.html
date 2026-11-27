@@ -1,0 +1,1324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Dino Dig</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #bfe6f5; -webkit-tap-highlight-color: transparent; }
+  body { font: 13px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
+  #net { position: fixed; left: max(10px, env(safe-area-inset-left)); bottom: max(5px, env(safe-area-inset-bottom)); font-size: 11px; color: #33513f; opacity: .5; pointer-events: none; white-space: nowrap; }
+  #mute { position: fixed; top: 10px; right: 10px; width: 48px; height: 48px; padding: 0; border: 0; border-radius: 50%; background: #ffffffb0; box-shadow: 0 2px 6px #0002; font-size: 22px; line-height: 48px; touch-action: none; cursor: pointer; }
+  #mute[hidden] { display: none; }
+  #safe { position: fixed; inset: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); visibility: hidden; pointer-events: none; }
+</style>
+<script src="https://cdn.multiplayeragent.com/sdk/mp.global.js"></script>
+</head>
+<body>
+<canvas id="game"></canvas>
+<button id="mute" aria-label="Sound on or off">🔊</button>
+<div id="net">Connecting…</div>
+<div id="safe"></div>
+<script>
+/* ═══ DINO DIG · a Multiplayer Agent starter ═══════════════════════════════════════════
+ * Rub the sand away and find a dinosaur, then watch it come alive. For little kids (2–5).
+ * Co-op, 1–6 players; a mole and a crab help slowly. No reading, no losing, no end.
+ *
+ * WHERE THINGS ARE (search for the "── " headers):
+ *   CONFIG ........ every number worth tuning: the pit, brushes, the wire, buddies, the party
+ *   DINOSAURS ..... each dinosaur as data: a few simple shapes, drawn twice (as bones and alive)
+ *   TREASURES ..... the small things hidden in the sand
+ *   CONNECTION .... MP_CONNECT, joining, the offline room, who is host
+ *   THE PIT ....... cells, the bone area, treasure places, what this screen shows as brushed
+ *   SAND LAYER .... the smooth sand picture: an offscreen canvas erased with soft round brushes
+ *   HOST .......... the pit meta, the sand mask, everyone's digs, the reveal, the next pit
+ *   BUDDIES (HOST)  the mole and the crab: slow wandering trails, away from where people dig
+ *   MY FINGERS .... every finger digs on its own; batching "dig" messages; publishing my fingers
+ *   OTHERS ........ everyone else's fingers and the buddies, glided between snapshots
+ *   PARTY ......... the reveal: blow, glow, rattle, stand up, roar, stomp, walk off
+ *   SOUND ......... soft pentatonic WebAudio, the mute button, spoken words
+ *   DRAW .......... layout (portrait turns the pit), pit, bones, the living dinosaur, buddies, meter, hand
+ *   INPUT ......... pointer events, every pointerId on its own
+ *   MAIN LOOP
+ *
+ * HOW THE MULTIPLAYER WORKS (a relay room: no server code):
+ *   - The HOST is the lowest sessionId among live players (heartbeat `hb` seen in the last 3s),
+ *     worked out every frame. Only the host writes the shared fields:
+ *       `pit`  {id, v, d: dinosaur index, s: seed for treasure places, r: when it woke up (0 = digging)}
+ *       `sand` {id: pit id, v, m: base64 bitmask, one bit per cell, 1 = brushed away}, at most 4×/s
+ *       `bots` [{i, k, x, y, d, f}] the buddies ~10×/s; their brushing goes straight into the mask.
+ *     Within one pit sand is only ever taken away, so merging digs is a plain OR.
+ *   - Each player brushes on its own screen at once and, about 8 times a second, sends the cells it
+ *     newly cleared: "dig" {p: pit id, c: [cell, cell, …]} (split when a long stroke clears many).
+ *     The host ORs them in (its own directly: mp.send is not echoed) and ignores digs for another
+ *     pit. My screen shows the host's mask plus my own cells it hasn't published yet; those are
+ *     sent again after 2.5s (an intent in flight when the host changes is lost).
+ *   - The host decides the reveal from the mask (CONFIG.revealAt of the bone area): it clears the
+ *     rest of the bones, writes `sand`, then `pit.r` = now. Every screen plays the same party from
+ *     that timestamp; the host starts the next pit (id + 1) when the party is over.
+ *   - Each player writes its OWN entity: `f` {p: [[x, y], …] my fingers in pit units, d: 1 while
+ *     digging} ~10×/s, `k` (which animal buddy I am) and `hb` once a second.
+ *   - A new host adopts `pit`, `sand` (plus its own unpublished cells) and `bots` and carries on.
+ *   - ?attract plays offline: the buddies and an autopilot finger dig fast (the preview video).
+ */
+
+// ── CONFIG ──────────────────────────────────────────────────────────────────────────
+const CONFIG = {
+  // the pit
+  cols: 48, rows: 30,     // sand cells across and down (one bit each on the wire)
+  cell: 20,               // a cell in pit units (the pit is cols*cell × rows*cell, fitted to the screen)
+  brush: 1.9,             // cells: radius a dragging finger brushes away
+  tapBrush: 1.6,          // cells: radius one tap brushes away
+  revealAt: 0.85,         // share of the bone area that must show before the dinosaur wakes up
+  treasures: 5,           // small treasures hidden in each pit
+  // the wire
+  digMs: 125,             // ms between my batched "dig" messages (8 a second)
+  digChunk: 200,          // most cells in one "dig" message (a long fast stroke is split)
+  digBurst: 3,            // most "dig" messages in one batch; the rest wait for the next one
+  resendMs: 2500,         // my cells the host hasn't published after this long are sent again
+  sandMs: 250,            // ms between the host's sand writes (only when something changed)
+  fingerMs: 100,          // ms between my finger updates
+  botMs: 100,             // ms between the host's buddy updates
+  // buddies (the host runs them)
+  buddies: 2,             // buddies with one person (or nobody) in the room
+  buddiesCrowd: 1,        // buddies once two or more people play
+  botSpeed: 2.4,          // cells per second when walking to a new spot
+  botBrush: 1.7,          // cells: a buddy's brush radius
+  botBrushMs: [2600, 3600], // how long a buddy brushes one spot
+  botDrift: 2,            // cells per second its brushing wanders along the sandy bones
+  botRestMs: [1000, 2000],  // how long it sits between spots
+  botShy: 7,              // cells: buddies keep this far from where a person dug …
+  botShyMs: 5000,         // … in the last this many ms
+  // the party (ms from the moment the host decides; every screen plays the same timeline)
+  blowMs: 700, glowMs: 1500, rattleMs: 700, standMs: 700, stompMs: 4000, walkOffMs: 1500,
+  slideMs: 900,           // a new pit slides in
+  // helping the child
+  hintIdleMs: 6000,       // the drawn hand comes back after this long without a touch
+  speak: true,            // say short words ("T-rex!") with the browser's speech, when it has it
+  volume: 0.22,           // master volume (kept at most 0.25)
+  // ?attract (the preview video)
+  attractPace: 4.5,       // buddies brush this much faster
+  attractParty: 1.6,      // the party runs this much faster
+  attractPreDug: 0.5,     // each attract pit starts with this share of the bones already showing
+};
+const COLS = CONFIG.cols, ROWS = CONFIG.rows, N = COLS * ROWS, CELL = CONFIG.cell, PW = COLS * CELL, PH = ROWS * CELL;
+// Each person is an animal buddy with a colour (picked like a colour: the first one nobody uses).
+// A game for little kids never reads or shows the shared player name (localStorage "mpa-name"): no names at all.
+const PLAYER_BUDDIES = [
+  { name: "Orange Fox", kind: "fox", color: "#f28a3c" }, { name: "Blue Bunny", kind: "bunny", color: "#5aa2ee" },
+  { name: "Yellow Chick", kind: "chick", color: "#f7c933" }, { name: "Green Frog", kind: "frog", color: "#5cc46a" },
+  { name: "Purple Cat", kind: "cat", color: "#a47de0" }, { name: "Brown Bear", kind: "bear", color: "#b98659" },
+  { name: "Pink Pig", kind: "pig", color: "#f592b8" }, { name: "Teal Mouse", kind: "mouse", color: "#3cbfb4" },
+];
+const BOT_BUDDIES = [{ name: "Mole", kind: "mole", color: "#8b6b58" }, { name: "Crab", kind: "crab", color: "#ff6f61" }];
+
+// ── DINOSAURS ───────────────────────────────────────────────────────────────────────
+// Each dinosaur lives in a 48×30 box (one unit ≈ one sand cell), facing right. Parts are drawn in
+// order, twice from the same numbers: as pale bones in the sand, and as the living animal.
+//   E(x, y, rx, ry, angle, role)            an ellipse: body, head, frill, club, egg
+//   C(x1, y1, x2, y2, r1, r2, role)         a tapered tube from (x1,y1): neck, tail, leg, legFar, arm, beak
+//   P(x, y, size, angle, role)              a pointy plate from its base (angle 0 = up): plate, horn, spike
+//   Wg(x1, y1, tipX, tipY, backX, backY)    a wing from the shoulder
+// "legFar" legs are the ones on the far side (drawn darker, first). Add a dinosaur by adding an entry.
+const E = (x, y, rx, ry, a, role) => ({ t: "E", x, y, rx, ry, a, role });
+const C = (x1, y1, x2, y2, r1, r2, role) => ({ t: "C", x1, y1, x2, y2, r1, r2, role });
+const P = (x, y, s, a, role) => ({ t: "P", x, y, s, a, role });
+const Wg = (x1, y1, x2, y2, x3, y3) => ({ t: "W", x1, y1, x2, y2, x3, y3, role: "wing" });
+const DINOS = [
+  { name: "T-rex", body: "#7cc66b", belly: "#e2f5b8", spots: "#62ae58", accent: "#ffd166", parts: [
+    C(20, 19.5, 18.5, 26.8, 2.6, 1.4, "legFar"), C(17, 16, 2.5, 22, 3.4, 0.9, "tail"), E(24, 15.5, 9.5, 6.8, -0.25, "body"),
+    C(30.5, 12, 35, 8.5, 2.8, 2.4, "neck"), C(30.5, 16.5, 33.5, 18.5, 1.1, 0.8, "arm"), E(38.5, 7, 6, 4.2, 0.05, "head"),
+    C(25, 19.5, 26.5, 27, 2.8, 1.4, "leg")] },
+  { name: "Triceratops", body: "#f59e5b", belly: "#ffdcb8", spots: "#e27f3f", accent: "#fff0b3", parts: [
+    C(15, 18, 14, 26.5, 2.6, 1.8, "legFar"), C(29, 18.5, 30, 26.5, 2.6, 1.8, "legFar"), C(11, 15, 2, 19.5, 3, 0.9, "tail"),
+    E(21, 14.5, 11.5, 7, -0.05, "body"), E(33, 10, 5, 7, 0.35, "frill"), E(38, 14, 5.8, 4, 0.15, "head"),
+    P(39.5, 10.8, 4.2, 0.55, "horn"), P(43.3, 13.4, 2.4, 0.9, "horn"),
+    C(18, 19, 18.5, 27, 2.8, 2, "leg"), C(32, 19, 33, 27, 2.8, 2, "leg")] },
+  { name: "Stegosaurus", body: "#86b3ec", belly: "#dcebff", spots: "#6a98d8", accent: "#ff9f7a", parts: [
+    P(12.5, 10.4, 3.2, -0.5, "plate"), P(16.5, 8.2, 4, -0.2, "plate"), P(21.5, 7.3, 4.6, 0, "plate"), P(26.5, 7.8, 4.2, 0.18, "plate"), P(31, 9.8, 3.4, 0.4, "plate"),
+    C(16, 17.5, 15, 26.5, 2.4, 1.8, "legFar"), C(30, 17.5, 31, 26.5, 2.4, 1.8, "legFar"), C(12, 14, 1.8, 12.5, 3, 1, "tail"),
+    P(3.5, 11.8, 2.4, -0.9, "spike"), P(6.5, 11.4, 2.4, -0.4, "spike"), E(22, 13.5, 11, 6.5, 0, "body"),
+    C(32, 15.5, 37, 17.5, 2.4, 1.8, "neck"), E(40, 18, 4, 2.8, 0.15, "head"),
+    C(19, 18.5, 19.5, 27, 2.6, 2, "leg"), C(33, 18.5, 34, 27, 2.6, 2, "leg")] },
+  { name: "Long-neck", body: "#b495e2", belly: "#ecdcff", spots: "#9879cf", accent: "#ffd166", parts: [
+    C(13, 17, 12.5, 27, 2.4, 2, "legFar"), C(25, 17, 26, 27, 2.4, 2, "legFar"), C(9, 15, 1.5, 22.5, 2.8, 0.8, "tail"),
+    E(18, 14, 10, 5.8, -0.1, "body"), C(25, 11, 37, 4.2, 3, 2, "neck"), E(40, 4.2, 4, 2.6, 0.1, "head"),
+    C(16, 18, 16.5, 28, 2.6, 2.1, "leg"), C(28, 17, 29, 28, 2.6, 2.1, "leg")] },
+  { name: "Pterosaur", body: "#f48cb5", belly: "#ffd9e8", spots: "#e2709d", accent: "#ffd166", wing: "#f07aa8", parts: [
+    Wg(21, 14, 2.5, 5, 15.5, 22), Wg(27, 14, 45.5, 5, 32.5, 22),
+    C(22.5, 21.5, 21.5, 27.5, 1.3, 0.9, "leg"), C(25.5, 21.5, 26.5, 27.5, 1.3, 0.9, "leg"), E(24, 17, 4.6, 6.5, 0, "body"),
+    P(24.2, 5.8, 3.6, -0.7, "horn"), C(27, 9.5, 33.5, 11.2, 1.4, 0.5, "beak"), E(24.5, 8.5, 4.2, 3.6, 0, "head")] },
+  { name: "Ankylosaur", body: "#e8b84a", belly: "#fff1bd", spots: "#c9952c", accent: "#a87b2c", parts: [
+    C(15, 19, 14.5, 26.5, 2.6, 2.2, "legFar"), C(30, 19, 30.5, 26.5, 2.6, 2.2, "legFar"), C(11, 17, 3.5, 18, 2.6, 1.4, "tail"),
+    E(3, 18, 2.6, 2.2, 0, "club"), E(22, 15, 12.5, 6.6, 0, "body"),
+    P(13, 10, 2.4, -0.4, "spike"), P(17.5, 8.9, 2.6, -0.15, "spike"), P(22.5, 8.6, 2.6, 0, "spike"), P(27.5, 9, 2.5, 0.15, "spike"), P(31.8, 10.4, 2.2, 0.4, "spike"),
+    E(37.5, 16, 4.8, 3.6, 0.1, "head"), C(18, 20, 18.5, 27.5, 2.8, 2.3, "leg"), C(33, 20, 33.5, 27.5, 2.8, 2.3, "leg")] },
+  { name: "Baby dino", body: "#68cfc4", belly: "#d6f7f2", spots: "#4db6aa", accent: "#fff6e3", egg: true, parts: [
+    E(24, 15.5, 13.5, 14, 0, "egg"), C(17, 21, 11.5, 14.5, 2.6, 0.9, "tail"), E(23, 18.5, 7.5, 6.3, 0, "body"),
+    C(20.5, 23.5, 20.5, 27.5, 2, 1.5, "leg"), C(26, 23.5, 26.5, 27.5, 2, 1.5, "leg"), C(29, 17, 32, 19, 1.3, 0.9, "arm"),
+    E(29, 10, 5.8, 4.8, 0.1, "head")] },
+];
+for (const d of DINOS) { let li = 0; for (const p of d.parts) if (p.role === "leg" || p.role === "legFar") p.li = li++; }
+
+// ── TREASURES ───────────────────────────────────────────────────────────────────────
+const TREASURES = [{ kind: "shell", say: "A shell!" }, { kind: "coin", say: "A coin!" }, { kind: "boot", say: "An old boot!" },
+  { kind: "ammonite", say: "A spiral shell!" }, { kind: "gem", say: "A gem!" }];
+
+// ── CONNECTION ──────────────────────────────────────────────────────────────────────
+// The builder fills these in for this game. Downloaded from GitHub? Put your own pk_ key here.
+const MP_CONNECT = {
+  key: 'pk_REPLACE_ME',
+  room: 'dino-dig',
+  endpoint: 'wss://live.multiplayeragent.com',
+  apiUrl: 'https://api.multiplayeragent.com',
+};
+const ATTRACT = new URLSearchParams(location.search).has("attract");
+
+/** Same shape as the SDK client, kept in this tab: offline play and ?attract. */
+function localRoom() {
+  const id = "local", state = { entities: { players: { [id]: {} } }, shared: {} }, subs = [];
+  let queued = false;
+  const emit = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; subs.forEach((f) => f(state)); }); } };
+  const put = (o, k, v) => { if (typeof k === "object") Object.assign(o, k); else o[k] = v; emit(); };
+  return {
+    sessionId: id, state, offline: true,
+    me: { set: (k, v) => put(state.entities.players[id], k, v) },
+    setShared: (k, v) => put(state.shared, k, v),
+    onState: (f) => { subs.push(f); f(state); }, onJoin() {}, onLeave() {}, on() {}, send() {},
+    onDisconnect() {}, onReconnect() {}, leave: async () => {},
+  };
+}
+
+async function connect() {
+  if (ATTRACT || typeof MP === "undefined") return localRoom();
+  try {
+    const join = MP.join({ ...MP_CONNECT });
+    const mp = await Promise.race([join, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), 10000))]);
+    window.mp = mp; // the builder calls window.mp.leave() when the page closes
+    return mp;
+  } catch (e) {
+    console.warn("Playing offline:", e && e.message);
+    return localRoom();
+  }
+}
+
+const parse = (v, fallback) => { if (typeof v !== "string") return fallback; try { return JSON.parse(v); } catch { return fallback; } };
+const memo = new Map();
+/** A shared JSON field, parsed once per change (read-only: never mutate what this returns). */
+function shared(key, fallback) {
+  const raw = S.shared[key], m = memo.get(key);
+  if (m && m.raw === raw) return m.v;
+  const v = parse(raw, fallback); memo.set(key, { raw, v }); return v;
+}
+let net = null;      // the room client (real or local)
+let S = { entities: { players: {} }, shared: {} }; // latest state
+const seenHb = new Map(); // sessionId -> { hb, at } on OUR clock
+
+/** Players whose heartbeat moved in the last 3s (plus us), sorted by sessionId. */
+function livePlayers() {
+  const now = performance.now(), out = [];
+  for (const [id, p] of Object.entries(S.entities.players || {})) {
+    const s = seenHb.get(id);
+    if (!s || s.hb !== p.hb) seenHb.set(id, { hb: p.hb, at: now });
+    if (id === net.sessionId || now - seenHb.get(id).at < 3000) out.push(id);
+  }
+  return out.sort();
+}
+let frameAt = 0, wokeAt = -1e9; // my loop's last frame, and when it last woke from a stall (a frozen or background tab)
+/** Never while my own loop is stalled, nor for 0.7s after it wakes: the room moved on without me, so the newer state lands first. */
+const isHost = () => livePlayers()[0] === net.sessionId && performance.now() - frameAt < 1000 && performance.now() - wokeAt > 700;
+
+// ── HELPERS ─────────────────────────────────────────────────────────────────────────
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const ease = (k) => k * k * (3 - 2 * k);
+const rand = (a, b) => a + Math.random() * (b - a);
+/** Seeded random numbers (mulberry32): every screen gets the same treasure places from the pit seed. */
+function mulberry32(a) { return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+/** The sand mask on the wire: one bit per cell, base64. */
+function encodeMask(mask) {
+  const bytes = new Uint8Array(Math.ceil(N / 8));
+  for (let i = 0; i < N; i++) if (mask[i]) bytes[i >> 3] |= 1 << (i & 7);
+  let s = ""; for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+function orMaskFrom(b64, mask) {
+  let s = ""; try { s = atob(String(b64 || "")); } catch { return; }
+  for (let i = 0; i < N; i++) if (s.charCodeAt(i >> 3) & (1 << (i & 7))) mask[i] = 1;
+}
+const shadeCache = new Map();
+/** A colour made darker (amt < 0) or lighter (amt > 0). */
+function shade(hex, amt) {
+  const key = hex + amt; let v = shadeCache.get(key); if (v) return v;
+  const n = parseInt(hex.slice(1), 16), ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => Math.round(amt < 0 ? c * (1 + amt) : c + (255 - c) * amt));
+  v = `rgb(${ch[0]},${ch[1]},${ch[2]})`; shadeCache.set(key, v); return v;
+}
+
+// ── THE PIT ─────────────────────────────────────────────────────────────────────────
+// Pit units: x 0..PW, y 0..PH. The dinosaur's 48×30 box is fitted into the middle of the pit.
+const DU = Math.min(PW / 48, PH / 30), DOX = (PW - 48 * DU) / 2, DOY = (PH - 30 * DU) / 2;
+const cellX = (i) => ((i % COLS) + 0.5) * CELL, cellY = (i) => (Math.floor(i / COLS) + 0.5) * CELL;
+
+function ellipseIn(p, x, y, k, slack) {
+  const dx = x - p.x, dy = y - p.y, c = Math.cos(-p.a), s = Math.sin(-p.a), lx = dx * c - dy * s, ly = dx * s + dy * c;
+  return (lx / (p.rx * k + slack)) ** 2 + (ly / (p.ry * k + slack)) ** 2 <= 1;
+}
+/** Distance from (x,y) to a tube, and the tube's radius there. */
+function tubeAt(x1, y1, x2, y2, r1, r2, x, y) {
+  const dx = x2 - x1, dy = y2 - y1, l = dx * dx + dy * dy, t = l ? clamp(((x - x1) * dx + (y - y1) * dy) / l, 0, 1) : 0;
+  return { d: Math.hypot(x - x1 - dx * t, y - y1 - dy * t), r: lerp(r1, r2, t) };
+}
+/** Is (x, y) (dinosaur units) on the BONES of this part? (The bones are thinner than the living animal.) */
+function onBone(p, x, y, slack) {
+  if (p.t === "E") {
+    if (p.role === "egg") { const dx = (x - p.x) / p.rx, dy = (y - p.y) / p.ry, q = Math.hypot(dx, dy); return Math.abs(q - 1) * Math.min(p.rx, p.ry) < 0.9 + slack; }
+    return ellipseIn(p, x, y, p.role === "club" ? 1 : 0.92, slack);
+  }
+  if (p.t === "C") {
+    const { d, r } = tubeAt(p.x1, p.y1, p.x2, p.y2, p.r1, p.r2, x, y);
+    return p.role === "leg" || p.role === "legFar" || p.role === "arm" ? d <= (p.r1 + p.r2) * 0.24 + 0.45 + slack : d <= r * 0.62 + slack;
+  }
+  if (p.t === "P") { const cx = p.x + Math.sin(p.a) * p.s * 0.4, cy = p.y - Math.cos(p.a) * p.s * 0.4; return Math.hypot(x - cx, y - cy) <= p.s * 0.36 + slack; }
+  if (p.t === "W") return tubeAt(p.x1, p.y1, p.x2, p.y2, 1, 0.6, x, y).d <= 0.75 + slack || tubeAt(p.x2, p.y2, p.x3, p.y3, 0.5, 0.5, x, y).d <= 0.5 + slack;
+  return false;
+}
+const boneCache = new Map();
+/** The cells over a dinosaur's bones (what the meter and the reveal count). */
+function boneCells(d) {
+  if (boneCache.has(d)) return boneCache.get(d);
+  const out = [], parts = DINOS[d].parts;
+  for (let i = 0; i < N; i++) {
+    const x = (cellX(i) - DOX) / DU, y = (cellY(i) - DOY) / DU;
+    if (parts.some((p) => onBone(p, x, y, 0.35))) out.push(i);
+  }
+  const r = { list: out, set: new Uint8Array(N) }; for (const i of out) r.set[i] = 1;
+  boneCache.set(d, r); return r;
+}
+function coverage(mask, d) { const b = boneCells(d).list; let n = 0; for (const i of b) n += mask[i]; return b.length ? n / b.length : 1; }
+
+/** Treasure places for one pit, from its seed (the same on every screen): off the bones, apart, not at the edge. */
+function placeTreasures(pit) {
+  const rnd = mulberry32(pit.s | 0), bones = boneCells(pit.d).set, out = [];
+  const kinds = TREASURES.map((t, i) => i).sort(() => rnd() - 0.5);
+  for (let tries = 0; tries < 600 && out.length < CONFIG.treasures; tries++) {
+    const cx = 2 + Math.floor(rnd() * (COLS - 4)), cy = 2 + Math.floor(rnd() * (ROWS - 4));
+    let clear = true;
+    for (let dy = -1; dy <= 1 && clear; dy++) for (let dx = -1; dx <= 1; dx++) if (bones[(cy + dy) * COLS + cx + dx]) { clear = false; break; }
+    if (!clear || out.some((t) => Math.hypot(t.cx - cx, t.cy - cy) < 7)) continue;
+    const cells = [];
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (dx * dx + dy * dy <= 1) cells.push((cy + dy) * COLS + cx + dx);
+    const t = TREASURES[kinds[out.length % kinds.length]];
+    out.push({ ...t, cx, cy, x: (cx + 0.5) * CELL, y: (cy + 0.5) * CELL, cells, found: false, hop: -1e9, spin: rnd() * 6 });
+  }
+  return out;
+}
+
+// What this screen shows for the current pit:
+let Pit = null;            // { id, d, s, treasures, floor, sand, sandCtx, k, at, slide } (the pit being drawn)
+let oldPit = null;         // the pit sliding out
+const sharedMask = new Uint8Array(N); // the host's published mask for this pit
+const mine = new Uint8Array(N);       // cells I brushed in this pit
+const mineAt = new Float64Array(N);   // when (to resend the ones the host hasn't shown)
+const view = new Uint8Array(N);       // what this screen counts as brushed: the host's mask OR mine
+const erased = new Uint8Array(N);     // cells already erased from my sand picture
+let eraseQ = [];                      // cells to erase softly (others' digs), a few each frame
+let lastSandRaw = null;
+
+/** The pit meta: the host's live copy, or what the host wrote. */
+function curPit() { return isHost() && host.on ? host.pit : shared("pit", null); }
+
+function enterPit(p, now) {
+  const first = !Pit;
+  oldPit = first ? null : { floor: Pit.floor, sand: Pit.sand, d: Pit.d, treasures: Pit.treasures };
+  Pit = { id: p.id, d: ((p.d | 0) % DINOS.length + DINOS.length) % DINOS.length, s: p.s | 0, at: now, slide: !first, fresh: true };
+  Pit.treasures = placeTreasures(Pit);
+  for (const a of [sharedMask, mine, mineAt, erased]) a.fill(0);
+  eraseQ = []; outbox.clear(); lastSandRaw = null; party.fired = new Set(); meter.shown = 0;
+  readSharedSand(); computeView();
+  buildPitPictures();
+  for (const t of Pit.treasures) if (uncovered(t)) t.found = true; // a joiner mid-pit: no chimes for old finds
+  Pit.fresh = false;
+}
+
+function readSharedSand() {
+  const raw = S.shared.sand;
+  if (!Pit || raw === lastSandRaw) return;
+  const sd = parse(raw, null);
+  if (sd && sd.id === Pit.id) { orMaskFrom(sd.m, sharedMask); lastSandRaw = raw; } // another pit's sand: keep what I have
+}
+function computeView() {
+  const src = isHost() && host.on && host.pit && host.pit.id === Pit.id ? host.mask : sharedMask;
+  for (let i = 0; i < N; i++) view[i] = src[i] | mine[i];
+}
+const uncovered = (t) => { let n = 0; for (const i of t.cells) n += view[i]; return n / t.cells.length >= 0.55; };
+
+// ── SAND LAYER ──────────────────────────────────────────────────────────────────────
+// The truth is the coarse cell grid; the picture is smooth: an offscreen canvas of sand, erased with
+// a soft round brush. My own strokes erase along the stroke at once; cells others cleared erase as
+// soft circles (with a puff), a few per frame.
+const brushImg = (() => {
+  const c = document.createElement("canvas"); c.width = c.height = 128;
+  const x = c.getContext("2d"), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "#fff"); g.addColorStop(0.62, "#fff"); g.addColorStop(1, "rgba(255,255,255,0)");
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128); return c;
+})();
+
+function makeCanvas(w, h) { const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c; }
+
+/** Paint this pit's floor (damp sand) and sand (dry, rippled) pictures, then erase what is already brushed. */
+function buildPitPictures() {
+  const k = clamp(L.s * DPR, 0.5, 1.5), rnd = mulberry32((Pit.s | 0) ^ 0x5eed);
+  Pit.k = k; Pit.floor = makeCanvas(PW * k, PH * k); Pit.sand = makeCanvas(PW * k, PH * k);
+  const f = Pit.floor.getContext("2d"); f.setTransform(k, 0, 0, k, 0, 0);
+  let g = f.createLinearGradient(0, 0, PW, PH); g.addColorStop(0, "#b98450"); g.addColorStop(1, "#a37140");
+  f.fillStyle = g; f.fillRect(0, 0, PW, PH);
+  for (let i = 0; i < 900; i++) { f.fillStyle = rnd() < 0.5 ? "#a8763f55" : "#dcae7344"; f.beginPath(); f.arc(rnd() * PW, rnd() * PH, 1 + rnd() * 3, 0, 7); f.fill(); }
+  for (let i = 0; i < 26; i++) { f.fillStyle = ["#9c8a78", "#b3a08a", "#8f7d6a"][i % 3]; f.beginPath(); f.ellipse(rnd() * PW, rnd() * PH, 4 + rnd() * 7, 3 + rnd() * 5, rnd() * 3, 0, 7); f.fill(); }
+  const s = Pit.sand.getContext("2d"); s.setTransform(k, 0, 0, k, 0, 0);
+  const tint = rnd() * 14 - 7;
+  g = s.createLinearGradient(0, 0, PW, PH); g.addColorStop(0, `hsl(${40 + tint},80%,80%)`); g.addColorStop(1, `hsl(${36 + tint},72%,71%)`);
+  s.fillStyle = g; s.fillRect(0, 0, PW, PH);
+  for (let i = 0; i < 40; i++) { s.fillStyle = rnd() < 0.5 ? "#fff4d81a" : "#c9964f14"; s.beginPath(); s.ellipse(rnd() * PW, rnd() * PH, 40 + rnd() * 90, 20 + rnd() * 50, rnd() * 3, 0, 7); s.fill(); }
+  s.strokeStyle = "#c99a5a40"; s.lineWidth = 3; s.lineCap = "round";
+  for (let i = 0; i < 22; i++) { const y0 = rnd() * PH, ph = rnd() * 6, len = 120 + rnd() * 260, x0 = rnd() * PW; s.beginPath(); for (let x = 0; x <= len; x += 10) s.lineTo(x0 + x, y0 + Math.sin(ph + x / 38) * 6); s.stroke(); }
+  for (let i = 0; i < 1600; i++) { s.fillStyle = ["#fff7e2aa", "#d4a76188", "#e9c48a99", "#b88a5066"][i % 4]; s.fillRect(rnd() * PW, rnd() * PH, 1.5 + rnd() * 1.5, 1.5 + rnd() * 1.5); }
+  for (let i = 0; i < 18; i++) { s.fillStyle = "#c6ad8c"; s.beginPath(); s.ellipse(rnd() * PW, rnd() * PH, 3 + rnd() * 4, 2 + rnd() * 3, rnd() * 3, 0, 7); s.fill(); }
+  s.globalCompositeOperation = "destination-out";
+  Pit.sandCtx = s;
+  for (let i = 0; i < N; i++) { erased[i] = view[i]; if (view[i]) eraseSand(cellX(i), cellY(i), CELL * 1.05); }
+}
+function eraseSand(x, y, r) { Pit.sandCtx.drawImage(brushImg, x - r, y - r, 2 * r, 2 * r); } // the sand context is already scaled to pit units
+
+/** Erase, softly, the cells this screen counts as brushed but hasn't erased yet (others' digs, the reveal). */
+function syncSandPicture(dt) {
+  for (let i = 0; i < N; i++) if (view[i] && !erased[i]) { erased[i] = 1; eraseQ.push(i); }
+  const ph = partyNow(), blow = ph && ph.name === "blow";
+  eraseBudget += (blow ? 500 : 1500) * dt; // cells per second: the reveal blows away gently, others' digs show at once
+  for (; eraseBudget >= 1 && eraseQ.length; eraseBudget--) {
+    const i = eraseQ.splice(Math.floor(Math.random() * Math.min(eraseQ.length, 10)), 1)[0];
+    eraseSand(cellX(i), cellY(i), CELL * 1.05);
+    if (Math.random() < (blow ? 0.25 : 0.4)) puff(cellX(i), cellY(i), blow);
+  }
+  if (!eraseQ.length) eraseBudget = Math.min(eraseBudget, 1);
+}
+let eraseBudget = 0;
+
+// ── HOST ────────────────────────────────────────────────────────────────────────────
+const host = { on: false, pit: null, mask: new Uint8Array(N), dirty: false, sandV: 0, lastSand: 0, lastBots: 0, bots: new Map(), spots: [], lastSpots: 0 };
+const sharedV = (key) => { const o = shared(key, null); return o && typeof o.v === "number" ? o.v : 0; };
+
+/** Become host: take over the pit, the sand and the buddies exactly as state has them. */
+function adoptHost() {
+  const p = shared("pit", null);
+  host.pit = p && typeof p.id === "number" ? { ...p } : null;
+  host.mask = new Uint8Array(N);
+  const sd = shared("sand", null);
+  host.sandV = sd && typeof sd.v === "number" ? sd.v : 0;
+  if (host.pit && sd && sd.id === host.pit.id) orMaskFrom(sd.m, host.mask);
+  if (host.pit && Pit && Pit.id === host.pit.id) for (let i = 0; i < N; i++) if (mine[i] && !host.mask[i]) { host.mask[i] = 1; host.dirty = true; } // my cells the old host never published
+  host.bots.clear();
+  const now = performance.now();
+  for (const b of shared("bots", [])) if (b && typeof b.x === "number") host.bots.set(b.i, { i: b.i, k: b.k | 0, x: b.x, y: b.y, f: b.f || 1, d: 0, mode: "rest", until: now + 600, tx: b.x, ty: b.y });
+  host.on = true;
+  if (!host.pit) newPit();
+}
+
+function writePit() { host.pit.v = Math.max(host.pit.v || 0, sharedV("pit")) + 1; net.setShared("pit", JSON.stringify(host.pit)); }
+function writeSand() {
+  host.sandV = Math.max(host.sandV, sharedV("sand")) + 1;
+  net.setShared("sand", JSON.stringify({ id: host.pit.id, v: host.sandV, m: encodeMask(host.mask) }));
+  host.dirty = false; host.lastSand = performance.now();
+}
+
+/** A fresh pit with a different dinosaur: sand first, then the meta (so screens never pair new meta with old sand). */
+function newPit() {
+  const prev = host.pit, n = DINOS.length;
+  const d = prev ? (prev.d + 1 + Math.floor(Math.random() * (n - 1))) % n : Math.floor(Math.random() * n);
+  host.pit = { id: Math.max(prev ? prev.id : 0, (shared("pit", null) || { id: 0 }).id | 0) + 1, v: prev ? prev.v : sharedV("pit"), d, s: Math.floor(Math.random() * 1e9), r: 0 };
+  host.mask = new Uint8Array(N);
+  if (ATTRACT) preDig(host.mask, d);
+  writeSand(); writePit();
+}
+/** ?attract: start each pit partly dug, in round patches, so the short video reaches the dinosaur. */
+function preDig(mask, d) {
+  const bones = boneCells(d).list;
+  for (let tries = 0; tries < 200 && coverage(mask, d) < CONFIG.attractPreDug; tries++) {
+    const i = bones[Math.floor(Math.random() * bones.length)];
+    clearCircle(mask, cellX(i), cellY(i), CELL * 2.2, null);
+  }
+}
+
+/** Mark every cell within r of (x, y) brushed in `mask`; `onNew(i)` for each one that wasn't. */
+function clearCircle(mask, x, y, r, onNew) {
+  const c0 = Math.max(0, Math.floor((x - r) / CELL)), c1 = Math.min(COLS - 1, Math.floor((x + r) / CELL));
+  const r0 = Math.max(0, Math.floor((y - r) / CELL)), r1 = Math.min(ROWS - 1, Math.floor((y + r) / CELL));
+  let n = 0;
+  for (let cy = r0; cy <= r1; cy++) for (let cx = c0; cx <= c1; cx++) {
+    const i = cy * COLS + cx;
+    if (mask[i] || (cellX(i) - x) ** 2 + (cellY(i) - y) ** 2 > r * r) continue;
+    mask[i] = 1; n++; if (onNew) onNew(i);
+  }
+  return n;
+}
+
+/** A "dig" intent: OR the cells in, if it is for this pit. */
+function applyDig(from, msg) {
+  if (!msg || msg.p !== host.pit.id || !Array.isArray(msg.c) || msg.c.length > CONFIG.digChunk * 2) return; // a stale pit, or junk
+  let sx = 0, sy = 0, n = 0;
+  for (const c of msg.c) if (Number.isInteger(c) && c >= 0 && c < N) { if (!host.mask[c]) { host.mask[c] = 1; host.dirty = true; } sx += cellX(c); sy += cellY(c); n++; }
+  if (n) host.spots.push({ x: sx / n, y: sy / n, at: performance.now() }); // the buddies keep away from here for a while
+}
+
+function hostTick(dt, now) {
+  if (!host.on) adoptHost();
+  runBuddies(dt, now);
+  const p = host.pit;
+  if (!p.r && coverage(host.mask, p.d) >= CONFIG.revealAt) {
+    for (const i of boneCells(p.d).list) host.mask[i] = 1; // the last sand over the bones blows away by itself
+    writeSand(); p.r = Date.now(); writePit();
+  } else if (p.r && revealClock(p) >= PARTY_MS) newPit();
+  if (host.dirty && now - host.lastSand > CONFIG.sandMs) writeSand();
+}
+
+// ── BUDDIES (HOST) ──────────────────────────────────────────────────────────────────
+// A mole and a crab. They walk to a sandy spot over the bones, brush a slow wandering trail there,
+// sit for a moment, and pick another spot away from where people dug in the last 5 seconds.
+function runBuddies(dt, now) {
+  const humans = ATTRACT ? 0 : livePlayers().length, want = humans >= 2 ? CONFIG.buddiesCrowd : CONFIG.buddies;
+  while (host.bots.size < want) spawnBuddy(now);
+  while (host.bots.size > want) host.bots.delete([...host.bots.keys()].pop());
+  if (now - host.lastSpots > 300) { // where people are digging (my own fingers and everyone's published ones)
+    host.lastSpots = now;
+    for (const f of fingers.values()) if (f.dig) host.spots.push({ x: f.x, y: f.y, at: now });
+    for (const r of remotes.values()) if (r.d) for (const g of r.fingers) host.spots.push({ x: g.tx, y: g.ty, at: now });
+    host.spots = host.spots.filter((s) => now - s.at < CONFIG.botShyMs).slice(-60);
+  }
+  const partying = !!host.pit.r;
+  for (const b of host.bots.values()) stepBuddy(b, dt, now, partying);
+  if (now - host.lastBots > CONFIG.botMs) {
+    host.lastBots = now;
+    net.setShared("bots", JSON.stringify([...host.bots.values()].map((b) => ({ i: b.i, k: b.k, x: Math.round(b.x), y: Math.round(b.y), d: b.d, f: b.f }))));
+  }
+}
+function spawnBuddy(now) {
+  const used = new Set([...host.bots.values()].map((b) => b.k)), k = BOT_BUDDIES.findIndex((_, i) => !used.has(i));
+  const i = "b" + Math.random().toString(36).slice(2, 6), side = Math.random() < 0.5;
+  host.bots.set(i, { i, k: Math.max(0, k), x: side ? CELL * 2 : PW - CELL * 2, y: rand(CELL * 3, PH - CELL * 3), f: side ? 1 : -1, d: 0, mode: "rest", until: now + rand(600, 1400), tx: 0, ty: 0 });
+}
+const pace = () => (ATTRACT ? CONFIG.attractPace : 1);
+function stepBuddy(b, dt, now, partying) {
+  if (partying) { b.d = 0; b.mode = "rest"; b.until = now + rand(300, 900); return; } // they watch the dinosaur
+  const speed = CONFIG.botSpeed * CELL * pace();
+  if (b.mode === "rest") {
+    b.d = 0;
+    if (now > b.until) { const t = pickSpot(b, now); b.tx = t.x; b.ty = t.y; b.mode = "walk"; }
+  } else if (b.mode === "walk") {
+    const dx = b.tx - b.x, dy = b.ty - b.y, d = Math.hypot(dx, dy);
+    if (d < CELL * 0.6) { b.mode = "brush"; b.cx = b.x; b.cy = b.y; b.ph = 0; b.until = now + rand(...CONFIG.botBrushMs) / pace(); b.next = 0; }
+    else { const s = Math.min(d, speed * dt); b.x += dx / d * s; b.y += dy / d * s; if (Math.abs(dx) > 2) b.f = dx > 0 ? 1 : -1; }
+  } else { // brush: little loops around a centre that drifts along the sandy bones
+    b.ph += dt * 2.3 * pace(); b.d = 1;
+    if (now > (b.next || 0)) { b.next = now + 600; const t = nearestSandyBone(b.cx, b.cy, 5); if (t) { b.dx = t.x; b.dy = t.y; } else b.dx = undefined; }
+    if (b.dx !== undefined) { const dx = b.dx - b.cx, dy = b.dy - b.cy, d = Math.hypot(dx, dy) || 1, s = Math.min(d, CELL * CONFIG.botDrift * pace() * dt); b.cx += dx / d * s; b.cy += dy / d * s; }
+    const tx = b.cx + Math.cos(b.ph * 1.7) * CELL * 1.6, ty = b.cy + Math.sin(b.ph * 2.3) * CELL * 1.1, ox = b.x;
+    b.x = clamp(b.x + (tx - b.x) * Math.min(1, dt * 8), 0, PW); b.y = clamp(b.y + (ty - b.y) * Math.min(1, dt * 8), 0, PH);
+    if (Math.abs(b.x - ox) > 0.3) b.f = b.x > ox ? 1 : -1;
+    clearCircle(host.mask, b.x, b.y, CONFIG.botBrush * CELL, () => { host.dirty = true; });
+    if (now > b.until) { b.mode = "rest"; b.d = 0; b.until = now + rand(...CONFIG.botRestMs) / pace(); }
+  }
+}
+const nearHuman = (x, y, now) => host.spots.some((s) => now - s.at < CONFIG.botShyMs && Math.hypot(s.x - x, s.y - y) < CONFIG.botShy * CELL);
+/** A sandy spot over the bones with lots of sand around it, not near a person, not where the other buddy goes. */
+function pickSpot(b, now) {
+  const bones = boneCells(host.pit.d).list, mask = host.mask, sandy = bones.filter((i) => !mask[i]);
+  const pool = sandy.length ? sandy : [...Array(N).keys()].filter((i) => !mask[i]);
+  if (!pool.length) return { x: rand(CELL * 2, PW - CELL * 2), y: rand(CELL * 2, PH - CELL * 2) };
+  let best = null, bestScore = -1e9;
+  for (let k = 0; k < 40; k++) {
+    const i = pool[Math.floor(Math.random() * pool.length)], x = cellX(i), y = cellY(i);
+    let score = sandAround(mask, i, boneCells(host.pit.d).set) * 2 + sandAround(mask, i) * 0.3 - Math.hypot(x - b.x, y - b.y) / CELL * 0.15;
+    if (nearHuman(x, y, now)) score -= 100;
+    for (const o of host.bots.values()) if (o !== b && Math.hypot(o.tx - x, o.ty - y) < CELL * 6) score -= 20;
+    if (score > bestScore) { bestScore = score; best = { x, y }; }
+  }
+  return best;
+}
+/** Sandy cells (or, with `only`, sandy cells in that set) within 2 cells of cell i. */
+function sandAround(mask, i, only) { const cx = i % COLS, cy = Math.floor(i / COLS); let n = 0; for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const x = cx + dx, y = cy + dy, j = y * COLS + x; if (x >= 0 && y >= 0 && x < COLS && y < ROWS && !mask[j] && (!only || only[j])) n++; } return n; }
+function nearestSandyBone(x, y, maxCells) {
+  const bones = boneCells(host.pit.d).list; let best = null, bd = (maxCells * CELL) ** 2;
+  for (const i of bones) if (!host.mask[i]) { const d = (cellX(i) - x) ** 2 + (cellY(i) - y) ** 2; if (d < bd && !nearHuman(cellX(i), cellY(i), performance.now())) { bd = d; best = { x: cellX(i), y: cellY(i) }; } }
+  return best;
+}
+
+// ── MY FINGERS ──────────────────────────────────────────────────────────────────────
+const fingers = new Map();   // pointerId -> { x, y (pit units), sx, sy (screen), dig, type }
+let hover = null;            // the mouse with no button down: { x, y, sx, sy, at }
+let lastLift = null;         // where my last finger came up: { sx, sy, at } (my buddy fades out there)
+const outbox = new Set();    // cells brushed since my last "dig" message
+const digNet = { lastSend: 0, lastResend: 0, sent: 0, sentCells: 0 };
+let strokeLen = 0;           // pit units brushed this frame (the swish follows it)
+let myK = 0;                 // which PLAYER_BUDDIES I am
+
+/** Brush the sand at (x, y): erase the picture smoothly and mark the cells, at once on my screen. */
+function brushAt(x, y, r) {
+  eraseSand(x, y, r * 1.15);
+  const now = performance.now(), hosting = isHost() && host.on && host.pit && host.pit.id === Pit.id;
+  clearCircle(view, x, y, r, (i) => {
+    mine[i] = 1; mineAt[i] = now; erased[i] = 1;
+    if (hosting) { host.mask[i] = 1; host.dirty = true; } else outbox.add(i);
+  });
+  if (Math.random() < 0.35) puff(x + rand(-r, r) * 0.6, y + rand(-r, r) * 0.6, false);
+}
+function strokeDig(x0, y0, x1, y1, r) {
+  const d = Math.hypot(x1 - x0, y1 - y0), n = Math.max(1, Math.ceil(d / (r * 0.35)));
+  for (let k = 1; k <= n; k++) brushAt(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n, r);
+  strokeLen += d;
+}
+
+/** About 8 times a second: send my new cells to the host (split into chunks), and resend old unconfirmed ones. */
+function flushDigs(now) {
+  if (now - digNet.lastSend < CONFIG.digMs || !Pit) return;
+  digNet.lastSend = now;
+  if (isHost()) { outbox.clear(); return; } // the host applied them directly
+  if (now - digNet.lastResend > CONFIG.resendMs) {
+    digNet.lastResend = now;
+    for (let i = 0; i < N; i++) if (mine[i] && !sharedMask[i] && now - mineAt[i] > CONFIG.resendMs) { outbox.add(i); mineAt[i] = now; }
+  }
+  if (!outbox.size) return;
+  const cells = [...outbox];
+  for (let k = 0, sent = 0; k < cells.length && sent < CONFIG.digBurst; k += CONFIG.digChunk, sent++) {
+    const chunk = cells.slice(k, k + CONFIG.digChunk);
+    net.send("dig", { p: Pit.id, c: chunk });
+    for (const i of chunk) outbox.delete(i);
+    digNet.sent++; digNet.sentCells += chunk.length;
+  }
+}
+let lastFingerRaw = "", lastFingerSend = 0;
+function publishFingers(now) {
+  if (now - lastFingerSend < CONFIG.fingerMs) return;
+  const list = [...fingers.values()].slice(0, 3).map((f) => [Math.round(f.x), Math.round(f.y)]);
+  if (!list.length && hover && now - hover.at < 3000) list.push([Math.round(hover.x), Math.round(hover.y)]);
+  const raw = JSON.stringify({ p: list, d: [...fingers.values()].some((f) => f.dig) ? 1 : 0 });
+  if (raw === lastFingerRaw) return;
+  lastFingerSend = now; lastFingerRaw = raw; net.me.set("f", raw);
+}
+
+/** Two people joined at once with one buddy (or a bot has mine): the one with the higher sessionId picks a free one. */
+function fixBuddy() {
+  const others = Object.entries(S.entities.players || {}).filter(([id]) => id !== net.sessionId && livePlayers().includes(id));
+  const botColors = shared("bots", []).map((b) => BOT_BUDDIES[b.k | 0] && BOT_BUDDIES[b.k | 0].color);
+  if (!others.some(([id, p]) => Number(p.k) === myK && id < net.sessionId) && !botColors.includes(PLAYER_BUDDIES[myK].color)) return;
+  const taken = new Set(others.map(([, p]) => Number(p.k))), free = PLAYER_BUDDIES.findIndex((b, i) => !taken.has(i) && !botColors.includes(b.color));
+  if (free >= 0 && free !== myK) { myK = free; net.me.set("k", free); }
+}
+
+/** ?attract: a finger that rubs sweeping strokes over the sandy bones. */
+const auto = { x: PW / 2, y: PH / 2, tx: PW / 2, ty: PH / 2, next: 0, ph: 0 };
+function autopilot(dt, now) {
+  const ph = partyNow();
+  if (ph || !Pit || slideK(now) < 1) { fingers.delete("auto"); return; }
+  if (now > auto.next) {
+    auto.next = now + 700;
+    const bones = boneCells(Pit.d).list.filter((i) => !view[i]);
+    let best = null, bd = 1e12;
+    for (let k = 0; k < 30 && bones.length; k++) { const i = bones[Math.floor(Math.random() * bones.length)], d = (cellX(i) - auto.x) ** 2 + (cellY(i) - auto.y) ** 2; if (d < bd) { bd = d; best = i; } }
+    if (best !== null) { auto.tx = cellX(best); auto.ty = cellY(best); }
+  }
+  auto.ph += dt;
+  const dx = auto.tx - auto.x, dy = auto.ty - auto.y, d = Math.hypot(dx, dy) || 1, s = Math.min(d, 420 * dt);
+  const ox = auto.x, oy = auto.y;
+  auto.x += dx / d * s + Math.cos(auto.ph * 11) * 90 * dt * 4 * (-dy / d); auto.y += dy / d * s + Math.cos(auto.ph * 11) * 90 * dt * 4 * (dx / d);
+  auto.x = clamp(auto.x, 0, PW - 1); auto.y = clamp(auto.y, 0, PH - 1);
+  const f = fingers.get("auto") || { type: "auto", dig: true };
+  fingers.set("auto", Object.assign(f, { x: auto.x, y: auto.y, dig: true }, pitToScreen(auto.x, auto.y)));
+  strokeDig(ox, oy, auto.x, auto.y, CONFIG.brush * CELL);
+}
+
+// ── OTHERS ──────────────────────────────────────────────────────────────────────────
+// Snapshots come ~10 times a second; each thing glides from where it is drawn to its newest spot.
+function glide(o, x, y, now, ms) {
+  const c = o.tx === undefined ? null : gpos(o, now);
+  if (!c || Math.hypot(c.x - x, c.y - y) > CELL * 10) { o.fx = x; o.fy = y; } else { o.fx = c.x; o.fy = c.y; }
+  o.tx = x; o.ty = y; o.t0 = now; o.ms = ms;
+}
+function gpos(o, now) { const k = Math.min(1, (now - o.t0) / o.ms); return { x: o.fx + (o.tx - o.fx) * k, y: o.fy + (o.ty - o.fy) * k }; }
+
+const remotes = new Map(); // sessionId -> { raw, fingers: [glide], d, k, liftAt }
+function updateRemotes(now) {
+  const live = new Set(livePlayers());
+  for (const id of remotes.keys()) if (!live.has(id)) remotes.delete(id);
+  for (const id of live) {
+    if (id === net.sessionId) continue;
+    const p = S.entities.players[id] || {};
+    let r = remotes.get(id);
+    if (!r) { r = { raw: null, fingers: [], d: 0, liftAt: -1e9 }; remotes.set(id, r); }
+    r.k = clamp(Number(p.k) | 0, 0, PLAYER_BUDDIES.length - 1);
+    if (r.raw === p.f) continue;
+    r.raw = p.f;
+    const f = parse(p.f, null);
+    if (!f || !Array.isArray(f.p)) continue;
+    if (!f.p.length) { if (r.fingers.length && r.liftAt < 0) r.liftAt = now; r.d = 0; continue; } // lifted: keep the last spots, fading
+    r.liftAt = -1e9; r.d = f.d ? 1 : 0;
+    r.fingers.length = Math.min(r.fingers.length, f.p.length);
+    f.p.slice(0, 3).forEach(([x, y], j) => { if (!r.fingers[j]) r.fingers[j] = {}; glide(r.fingers[j], +x || 0, +y || 0, now, CONFIG.fingerMs * 1.15); });
+  }
+}
+const botViews = new Map(); // bot id -> glide (other screens only)
+let lastBotsRaw = null;
+/** The buddies to draw: the host's live ones, or the snapshots glided. */
+function buddyList(now) {
+  if (isHost() && host.on) return [...host.bots.values()].map((b) => ({ i: b.i, k: b.k, x: b.x, y: b.y, d: b.d, f: b.f }));
+  const raw = S.shared.bots, list = shared("bots", []);
+  if (raw !== lastBotsRaw) {
+    lastBotsRaw = raw;
+    for (const b of list) { let v = botViews.get(b.i); if (!v) { v = {}; botViews.set(b.i, v); } glide(v, +b.x || 0, +b.y || 0, now, CONFIG.botMs * 1.15); v.d = b.d; v.f = b.f; v.k = b.k | 0; }
+    for (const id of botViews.keys()) if (!list.some((b) => b.i === id)) botViews.delete(id);
+  }
+  return [...botViews.entries()].map(([i, v]) => ({ i, k: v.k, ...gpos(v, now), d: v.d, f: v.f }));
+}
+
+// ── PARTY ───────────────────────────────────────────────────────────────────────────
+const PHASES = [["blow", CONFIG.blowMs], ["glow", CONFIG.glowMs], ["rattle", CONFIG.rattleMs], ["stand", CONFIG.standMs], ["stomp", CONFIG.stompMs], ["off", CONFIG.walkOffMs]];
+const PARTY_MS = PHASES.reduce((a, [, d]) => a + d, 0);
+const party = { id: -1, r: 0, at: 0, fired: new Set(), lastThump: 0, cheerUntil: 0 };
+/** ms of party since the host decided (on my clock, started from the timestamp in `pit`). */
+function revealClock(p) {
+  if (party.id !== p.id || party.r !== p.r) { party.id = p.id; party.r = p.r; party.at = performance.now() - clamp(Date.now() - p.r, 0, PARTY_MS); }
+  return (performance.now() - party.at) * (ATTRACT ? CONFIG.attractParty : 1);
+}
+function partyNow() {
+  const p = curPit();
+  if (!p || !p.r || !Pit || Pit.id !== p.id) return null;
+  let t = revealClock(p);
+  for (const [name, d] of PHASES) { if (t < d) return { name, k: t / d, t }; t -= d; }
+  return { name: "done", k: 1, t };
+}
+const once = (key) => (party.fired.has(key) ? false : (party.fired.add(key), true));
+/** Sounds, words and bursts as the party reaches each moment (once each, on every screen). */
+function partyEvents(now) {
+  const ph = partyNow(); if (!ph) return;
+  const d = DINOS[Pit.d], n = d.parts.length;
+  if (ph.name === "blow" && once("blow")) { sfx.whoosh(); cheer(now); }
+  if (ph.name === "glow") { const i = Math.floor(ph.k * n); for (let j = 0; j <= Math.min(i, n - 1); j++) if (once("g" + j)) sfx.glow(j); }
+  if (ph.name === "rattle" && once("rattle")) sfx.rattle();
+  if (ph.name === "stand" && once("stand")) { const st = stageAt(ph, now); for (let i = 0; i < 24; i++) spark(st.x + rand(-1, 1) * 22 * st.s, st.y + rand(-1, 1) * 13 * st.s); say(d.name + "!"); }
+  if (ph.name === "stomp" && once("roar")) { sfx.roar(); sfx.tune(); confettiBurst(110); cheer(now); }
+  if (ph.name === "stomp" && ph.t < 900) { const st = stageAt(ph, now); if (Math.random() < 0.25) note(st.mouthX, st.mouthY); }
+  if ((ph.name === "stomp" || ph.name === "off") && Math.random() < 0.5) confettiBurst(1);
+}
+/** Where the living dinosaur is on screen: x, y (box centre), s (px per unit), rot, face (±1), walk phase, roar. */
+function stageAt(ph, now) {
+  const sk = { x: L.cx, y: L.cy, s: L.s * DU, rot: L.rot };
+  const s1 = Math.min(L.bw / 48, L.bh / 30) * 0.7, gy = L.by + L.bh - 15 * s1 - L.bh * 0.05;
+  const cx = L.bx + L.bw / 2, amp = Math.max(0, (L.bw - 48 * s1) / 2) * 0.85 + 3 * s1;
+  let o = { x: cx, y: gy, s: s1, rot: 0, face: 1, walk: 0, walkAmt: 0, roar: 0, hop: 0 };
+  if (ph.name === "blow" || ph.name === "glow" || ph.name === "rattle") o = { ...o, ...sk };
+  else if (ph.name === "stand") { const f = ease(ph.k); o = { ...o, x: lerp(sk.x, cx, f), y: lerp(sk.y, gy, f), s: lerp(sk.s, s1, f), rot: lerp(sk.rot, 0, f), hop: Math.sin(ph.k * Math.PI) * 2 }; }
+  else if (ph.name === "stomp") {
+    if (ph.t < 900) { o.roar = Math.sin(clamp(ph.t / 900, 0, 1) * Math.PI); o.walk = ph.t / 1000 * 8; o.walkAmt = 0.4; }
+    else { const u = (ph.t - 900) / (CONFIG.stompMs - 900); o.x = cx + amp * Math.sin(u * Math.PI * 2); o.face = Math.cos(u * Math.PI * 2) >= 0 ? 1 : -1; o.walk = ph.t / 1000 * 9; o.walkAmt = 1; }
+    o.hop = Math.abs(Math.sin(o.walk)) * 0.6;
+  } else if (ph.name === "off") { o.x = cx + (W - cx + 30 * s1) * ph.k * ph.k; o.walk = ph.t / 1000 * 10; o.walkAmt = 1; o.hop = Math.abs(Math.sin(o.walk)) * 0.6; }
+  else o.x = W + 60 * s1; // done: gone
+  o.mouthX = o.x + 15 * o.s * o.face; o.mouthY = o.y - 7 * o.s;
+  if (o.walkAmt && Math.abs(Math.sin(o.walk)) < 0.12 && now - party.lastThump > 220) { party.lastThump = now; sfx.thump(); }
+  return o;
+}
+function cheer(now) { party.cheerUntil = now + 1600; }
+
+// ── SOUND ───────────────────────────────────────────────────────────────────────────
+// Soft and round: triangle and sine notes from one pentatonic scale, short attacks, master ≤ 0.25.
+const sound = { ac: null, master: null, noise: null, muted: false };
+try { sound.muted = localStorage.getItem("mpa-mute") === "1"; } catch {}
+function unlockAudio() {
+  if (ATTRACT) return;
+  if (sound.ac) { if (sound.ac.state === "suspended") sound.ac.resume().catch(() => {}); return; }
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  const ac = new AC(); sound.ac = ac;
+  sound.master = ac.createGain(); sound.master.gain.value = sound.muted ? 0 : Math.min(0.25, CONFIG.volume); sound.master.connect(ac.destination);
+  // the brushing swish: soft looping noise through a band-pass; its volume follows how fast you brush
+  const buf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate), data = buf.getChannelData(0);
+  let last = 0; for (let i = 0; i < data.length; i++) { last = last * 0.6 + (Math.random() * 2 - 1) * 0.4; data[i] = last; }
+  const src = ac.createBufferSource(); src.buffer = buf; src.loop = true;
+  const bp = ac.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 1500; bp.Q.value = 0.6;
+  sound.noise = ac.createGain(); sound.noise.gain.value = 0;
+  src.connect(bp).connect(sound.noise).connect(sound.master); src.start();
+}
+function tone(freq, delay, dur, vol = 0.4, type = "triangle", slideTo = 0) {
+  const ac = sound.ac; if (!ac || sound.muted) return;
+  const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t); if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + 0.02); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(sound.master); o.start(t); o.stop(t + dur + 0.05);
+}
+const PENTA = [0, 2, 4, 7, 9];
+const noteHz = (n) => 261.63 * Math.pow(2, (PENTA[((n % 5) + 5) % 5] + 12 * Math.floor(n / 5)) / 12);
+const sfx = {
+  tick: () => tone(noteHz(10 + Math.floor(Math.random() * 5)), 0, 0.14, 0.16, "sine"),
+  chime: () => [0, 2, 4].forEach((k, j) => tone(noteHz(11 + k), j * 0.09, 0.6, 0.22, "sine")),
+  glow: (i) => tone(noteHz(5 + i), 0, 0.5, 0.25),
+  rattle: () => { for (let k = 0; k < 10; k++) tone(noteHz(12 + Math.floor(Math.random() * 5)), k * 0.06, 0.07, 0.12, "triangle"); },
+  whoosh: () => { if (!sound.noise || sound.muted) return; const g = sound.noise.gain, t = sound.ac.currentTime; g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(0.5, t + 0.25); g.linearRampToValueAtTime(0, t + 0.8); },
+  thump: () => tone(110, 0, 0.2, 0.4, "sine", 55),
+  giggle: () => [0, 1, 2].forEach((k) => tone(noteHz(9 + k), k * 0.07, 0.15, 0.2, "sine")),
+  /** A soft musical "roar": two voices a fifth apart sliding down, with a wobble. */
+  roar: () => {
+    const ac = sound.ac; if (!ac || sound.muted) return;
+    const t = ac.currentTime, lp = ac.createBiquadFilter(), g = ac.createGain(), lfo = ac.createOscillator(), lg = ac.createGain();
+    lp.type = "lowpass"; lp.frequency.value = 1300; lfo.frequency.value = 7; lg.gain.value = 10; lfo.connect(lg);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.32, t + 0.08); g.gain.linearRampToValueAtTime(0.25, t + 0.6); g.gain.linearRampToValueAtTime(0, t + 1.1);
+    for (const m of [1, 1.5]) { const o = ac.createOscillator(); o.type = "triangle"; o.frequency.setValueAtTime(262 * m, t); o.frequency.linearRampToValueAtTime(330 * m, t + 0.18); o.frequency.exponentialRampToValueAtTime(196 * m, t + 1.05); lg.connect(o.frequency); o.connect(lp); o.start(t); o.stop(t + 1.15); }
+    lp.connect(g).connect(sound.master); lfo.start(t); lfo.stop(t + 1.15);
+  },
+  tune: () => [5, 7, 9, 7, 10, 12, 10, 14].forEach((n, j) => tone(noteHz(n), 0.3 + j * 0.17, 0.3, 0.18)),
+};
+function setSwish(level) { if (sound.noise && !sound.muted) sound.noise.gain.setTargetAtTime(level, sound.ac.currentTime, 0.05); }
+/** Short spoken words; never throws, never queues behind the action, quiet when muted or in the preview. */
+function say(text) {
+  if (!CONFIG.speak || sound.muted || ATTRACT || !sound.ac) return;
+  try { const s = window.speechSynthesis; if (!s) return; s.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = 0.9; u.pitch = 1.3; u.volume = 0.8; s.speak(u); } catch {}
+}
+const muteBtn = document.getElementById("mute");
+function showMute() { muteBtn.textContent = sound.muted ? "🔇" : "🔊"; }
+muteBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+muteBtn.addEventListener("click", (e) => {
+  e.preventDefault(); muteBtn.blur();
+  sound.muted = !sound.muted; showMute();
+  try { localStorage.setItem("mpa-mute", sound.muted ? "1" : "0"); } catch {}
+  unlockAudio();
+  if (sound.master) sound.master.gain.setTargetAtTime(sound.muted ? 0 : Math.min(0.25, CONFIG.volume), sound.ac.currentTime, 0.05);
+  if (sound.muted) try { window.speechSynthesis && speechSynthesis.cancel(); } catch {}
+});
+showMute(); muteBtn.hidden = ATTRACT;
+
+// ── DRAW ────────────────────────────────────────────────────────────────────────────
+const cv = document.getElementById("game"), ctx = cv.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+// The layout: the pit as big as it fits, turned a quarter in portrait so it fills a tall screen
+// (the dinosaur keeps its shape), with a strip beside it for the picture meter and the mute button.
+const L = { cx: 0, cy: 0, s: 1, rot: 0, bx: 0, by: 0, bw: 0, bh: 0, meter: { x: 0, y: 0, w: 0, h: 0 } };
+let bgCv = null;
+const FRAME = 12; // px of wooden frame around the pit
+function fit() {
+  DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  const cs = getComputedStyle(document.getElementById("safe")), ins = ["Top", "Right", "Bottom", "Left"].map((k) => parseFloat(cs["padding" + k]) || 0);
+  const m = 10, top = ins[0] + m, left = ins[3] + m, right = W - ins[1] - m, bottom = H - Math.max(ins[2], 0) - 28;
+  const M = clamp(Math.min(W, H) * 0.2, 72, 120), FR = FRAME + 2;
+  let best = null;
+  for (const side of ["top", "left"]) { // the pit area, inside its wooden frame
+    const ax = (side === "left" ? left + M : left) + FR, ay = (side === "top" ? top + M : top) + FR, aw = right - FR - ax, ah = bottom - FR - ay;
+    const rot = aw >= ah ? 0 : -Math.PI / 2, pw = rot ? PH : PW, ph = rot ? PW : PH, s = Math.max(0.05, Math.min(aw / pw, ah / ph));
+    if (!best || s > best.s) best = { side, ax, ay, aw, ah, rot, s, bw: pw * s, bh: ph * s };
+  }
+  // space the pit doesn't need goes to the meter strip (the pit moves over by half of it)
+  const top1 = best.side === "top", grow = Math.max(0, Math.min((top1 ? best.ah - best.bh : best.aw - best.bw) * 0.8, 150)), S1 = M + grow;
+  Object.assign(L, { s: best.s, rot: best.rot, bw: best.bw, bh: best.bh, cx: best.ax + best.aw / 2 + (top1 ? 0 : grow / 2), cy: best.ay + best.ah / 2 + (top1 ? grow / 2 : 0) });
+  L.bx = L.cx - L.bw / 2; L.by = L.cy - L.bh / 2;
+  // the strip: mute button at one end, the meter in the rest
+  if (top1) {
+    muteBtn.style.left = (right - 48) + "px"; muteBtn.style.top = top + "px";
+    const h = S1 - 10, w = Math.min(right - left - 120, h * 1.6), hh = w / 1.6; L.meter = { x: left + (right - left - w) / 2, y: top + (S1 - hh) / 2 - 4, w, h: hh };
+  } else {
+    muteBtn.style.left = left + "px"; muteBtn.style.top = top + "px";
+    const w = S1 - 14, h = Math.min(w / 1.6, bottom - top - 70); L.meter = { x: left, y: top + 60 + (bottom - top - 60 - h) / 2 - 20, w, h };
+  }
+  muteBtn.style.right = "auto";
+  bgCv = makeCanvas(W * DPR, H * DPR);
+  const b = bgCv.getContext("2d"); b.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const g = b.createLinearGradient(0, 0, 0, H); g.addColorStop(0, "#c4ecfb"); g.addColorStop(0.45, "#dff5e6"); g.addColorStop(1, "#b5e0a0");
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+  const rnd = mulberry32(7);
+  for (let i = 0; i < 70; i++) { const x = rnd() * W, y = H * 0.35 + rnd() * H * 0.65; b.strokeStyle = "#86c47388"; b.lineWidth = 2.5; b.lineCap = "round"; b.beginPath(); b.moveTo(x, y); b.lineTo(x - 4, y - 10); b.moveTo(x, y); b.lineTo(x + 3, y - 12); b.stroke(); }
+  for (let i = 0; i < 4; i++) { const x = rnd() * W, y = rnd() * H * 0.3; b.fillStyle = "#ffffffaa"; for (const [dx, r] of [[0, 18], [18, 24], [40, 16]]) { b.beginPath(); b.arc(x + dx, y, r, 0, 7); b.fill(); } }
+  if (Pit) buildPitPictures();
+}
+addEventListener("resize", fit); addEventListener("orientationchange", fit);
+
+/** Pit units -> screen px (the same transform the pit is drawn with). */
+function pitToScreen(x, y) {
+  const px = (x - PW / 2) * L.s, py = (y - PH / 2) * L.s;
+  return L.rot ? { sx: L.cx + py, sy: L.cy - px } : { sx: L.cx + px, sy: L.cy + py };
+}
+/** Screen px -> pit units (the inverse: this is how a finger finds its spot in the pit). */
+function toPit(sx, sy) {
+  const dx = (sx - L.cx) / L.s, dy = (sy - L.cy) / L.s;
+  return L.rot ? { x: PW / 2 - dy, y: PH / 2 + dx } : { x: PW / 2 + dx, y: PH / 2 + dy };
+}
+function pitTransform(c) { c.setTransform(DPR, 0, 0, DPR, 0, 0); c.translate(L.cx, L.cy); c.rotate(L.rot); c.scale(L.s, L.s); c.translate(-PW / 2, -PH / 2); }
+const slideK = (now) => (Pit && Pit.slide ? clamp((now - Pit.at) / CONFIG.slideMs, 0, 1) : 1);
+
+function draw(now, dt) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(bgCv, 0, 0);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // the pit's wooden frame
+  const fr = FRAME;
+  roundRect(ctx, L.bx - fr, L.by - fr, L.bw + fr * 2, L.bh + fr * 2, fr * 1.2); ctx.fillStyle = "#b07a45"; ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = "#8a5a2e"; ctx.stroke();
+  roundRect(ctx, L.bx - fr * 0.45, L.by - fr * 0.45, L.bw + fr * 0.9, L.bh + fr * 0.9, fr * 0.6); ctx.fillStyle = "#946232"; ctx.fill();
+  if (!Pit) return;
+  const ph = partyNow(), sk = slideK(now);
+  pitTransform(ctx);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, PW, PH); ctx.clip();
+  if (sk < 1 && oldPit) { ctx.save(); ctx.translate(-PW * ease(sk), 0); drawPitLayers(oldPit, null, now, false); ctx.restore(); }
+  ctx.save(); ctx.translate(PW * (1 - ease(sk)), 0);
+  drawPitLayers(Pit, ph, now, !ph || ph.name === "blow" || ph.name === "glow" || ph.name === "rattle");
+  ctx.restore();
+  drawParticles(pitParts);
+  ctx.restore();
+  if (ph && ph.name !== "blow" && ph.name !== "glow" && ph.name !== "rattle") drawLiving(ph, now);
+  drawBuddies(now);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawParticles(screenParts);
+  drawMeter(now, dt, ph);
+  drawHint(now, ph);
+}
+
+function drawPitLayers(P, ph, now, bones) {
+  ctx.drawImage(P.floor, 0, 0, PW, PH);
+  for (const t of P.treasures) drawTreasure(t, now);
+  if (bones) {
+    ctx.save(); ctx.translate(DOX, DOY); ctx.scale(DU, DU);
+    drawDino(ctx, DINOS[P.d], "bones", boneStyle(ph, now));
+    ctx.restore();
+  }
+  ctx.drawImage(P.sand, 0, 0, PW, PH);
+}
+/** The bones' glow (one by one) and rattle during the party. */
+function boneStyle(ph, now) {
+  const n = DINOS[Pit.d].parts.length, o = { glow: null, shake: 0, t: now / 1000 };
+  if (!ph) return o;
+  if (ph.name === "glow") { const at = ph.k * n; o.glow = (i) => clamp(at - i, 0, 1) * (0.55 + 0.45 * Math.max(0, 1 - (at - i) / 2)); }
+  if (ph.name === "rattle") { o.glow = () => 0.6; o.shake = 0.35 * (1 - ph.k * 0.6); }
+  return o;
+}
+
+/** The dinosaur in its 48×30 box (the context is already scaled to it). mode: "bones" | "alive". */
+function drawDino(c, d, mode, o) {
+  c.lineJoin = "round"; c.lineCap = "round";
+  d.parts.forEach((p, i) => {
+    c.save();
+    if (o.shake) c.translate(Math.sin(o.t * 47 + i * 1.7) * o.shake, Math.cos(o.t * 41 + i * 2.3) * o.shake);
+    if (mode === "bones") {
+      if (o.glow && o.glow(i) > 0) { c.fillStyle = `rgba(255,214,102,${o.glow(i) * 0.55})`; c.beginPath(); footPath(c, p, 1); c.fill(); }
+      drawBone(c, p);
+    } else drawFlesh(c, d, p, o);
+    c.restore();
+  });
+  if (mode === "alive" && d.egg) drawEggShell(c, d, o);
+}
+function ellipsePath(c, x, y, rx, ry, a) { c.ellipse(x, y, Math.max(0.01, rx), Math.max(0.01, ry), a || 0, 0, Math.PI * 2); }
+/** A tapered tube from (x1,y1) radius r1 to (x2,y2) radius r2. */
+function tubePath(c, x1, y1, x2, y2, r1, r2) {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  c.moveTo(x1 + Math.cos(a + Math.PI / 2) * r1, y1 + Math.sin(a + Math.PI / 2) * r1);
+  c.arc(x1, y1, r1, a + Math.PI / 2, a + Math.PI * 1.5); c.arc(x2, y2, r2, a - Math.PI / 2, a + Math.PI / 2); c.closePath();
+}
+function platePath(c, p, grow = 0) {
+  const ux = Math.sin(p.a), uy = -Math.cos(p.a), nx = -uy, ny = ux, w = p.s * 0.32 + grow, tip = p.s + grow;
+  c.moveTo(p.x - nx * w, p.y - ny * w);
+  c.quadraticCurveTo(p.x - nx * w * 0.6 + ux * tip * 0.6, p.y - ny * w * 0.6 + uy * tip * 0.6, p.x + ux * tip, p.y + uy * tip);
+  c.quadraticCurveTo(p.x + nx * w * 0.6 + ux * tip * 0.6, p.y + ny * w * 0.6 + uy * tip * 0.6, p.x + nx * w, p.y + ny * w); c.closePath();
+}
+/** The bone footprint of a part, grown by `g` (the glow). */
+function footPath(c, p, g) {
+  if (p.t === "E") { if (p.role === "egg") { ellipsePath(c, p.x, p.y, p.rx + g, p.ry + g, p.a); c.moveTo(p.x + p.rx - 1.5, p.y); ellipsePath(c, p.x, p.y, p.rx - 1.5, p.ry - 1.5, p.a); } else ellipsePath(c, p.x, p.y, p.rx * 0.92 + g, p.ry * 0.92 + g, p.a); }
+  else if (p.t === "C") { const thin = p.role === "leg" || p.role === "legFar" || p.role === "arm"; tubePath(c, p.x1, p.y1, p.x2, p.y2, (thin ? (p.r1 + p.r2) * 0.3 : p.r1 * 0.6) + g, (thin ? (p.r1 + p.r2) * 0.3 : p.r2 * 0.6) + g); }
+  else if (p.t === "P") platePath(c, p, g * 0.6);
+  else if (p.t === "W") { tubePath(c, p.x1, p.y1, p.x2, p.y2, 0.8 + g, 0.5 + g); c.moveTo(p.x2, p.y2); tubePath(c, p.x2, p.y2, p.x3, p.y3, 0.5 + g, 0.5 + g); }
+}
+const BONE = "#fdf6e6", BONE_LINE = "#94784f", SOCKET = "#7f6548";
+function boneLine(c, pts, w, close) { // a pale line with a darker edge
+  for (const [col, lw] of [[BONE_LINE, w + 0.5], [BONE, w]]) { c.strokeStyle = col; c.lineWidth = lw; c.beginPath(); pts.forEach(([x, y], j) => (j ? c.lineTo(x, y) : c.moveTo(x, y))); if (close) c.closePath(); c.stroke(); }
+}
+function boneFill(c, pathFn) { c.beginPath(); pathFn(); c.fillStyle = BONE; c.fill(); c.lineWidth = 0.35; c.strokeStyle = BONE_LINE; c.stroke(); }
+function drawBone(c, p) {
+  if (p.t === "E" && p.role === "body") { // a ribcage: spine along the top, ribs curving down, a hip bone at the back
+    c.translate(p.x, p.y); c.rotate(p.a);
+    const rx = p.rx * 0.9, ry = p.ry * 0.88, spine = [];
+    for (let k = 0; k <= 12; k++) { const th = Math.PI + 0.25 + k / 12 * (Math.PI - 0.5); spine.push([Math.cos(th) * rx, Math.sin(th) * ry * 0.92]); }
+    for (const k of [3, 4.4, 5.8, 7.2, 8.6]) { const [sx, sy] = spine[Math.round(k)], ex = sx + rx * 0.12, ey = ry * 0.8 * Math.sqrt(Math.max(0, 1 - (ex / rx) ** 2)); boneLineCurve(c, sx, sy, sx + rx * 0.26, (sy + ey) / 2, ex, ey, 0.75); }
+    boneFill(c, () => ellipsePath(c, -rx * 0.68, -ry * 0.25, rx * 0.26, ry * 0.36, 0.3));
+    for (const [x, y] of spine) boneFill(c, () => ellipsePath(c, x, y, 0.75, 0.7, 0));
+  } else if (p.t === "E" && p.role === "head") { // a skull: round, a big eye hole, a nostril
+    c.translate(p.x, p.y); c.rotate(p.a);
+    boneFill(c, () => ellipsePath(c, 0, 0, p.rx * 0.92, p.ry * 0.86, 0));
+    c.fillStyle = SOCKET; c.beginPath(); ellipsePath(c, p.rx * 0.28, -p.ry * 0.2, p.ry * 0.3, p.ry * 0.3, 0); c.fill();
+    c.beginPath(); ellipsePath(c, p.rx * 0.78, -p.ry * 0.15, p.ry * 0.1, p.ry * 0.08, 0); c.fill();
+    c.strokeStyle = BONE_LINE; c.lineWidth = 0.35; c.beginPath(); c.moveTo(-p.rx * 0.2, p.ry * 0.35); c.quadraticCurveTo(p.rx * 0.4, p.ry * 0.62, p.rx * 0.85, p.ry * 0.25); c.stroke();
+  } else if (p.t === "E" && p.role === "egg") { // a cracked fossil egg
+    c.translate(p.x, p.y);
+    c.strokeStyle = BONE_LINE; c.lineWidth = 1.7; c.beginPath(); ellipsePath(c, 0, 0, p.rx, p.ry, 0); c.stroke();
+    c.strokeStyle = BONE; c.lineWidth = 1.2; c.setLineDash([3.2, 0.7]); c.beginPath(); ellipsePath(c, 0, 0, p.rx, p.ry, 0); c.stroke(); c.setLineDash([]);
+  } else if (p.t === "E") { // frill or club
+    c.translate(p.x, p.y); c.rotate(p.a);
+    boneFill(c, () => ellipsePath(c, 0, 0, p.rx * (p.role === "club" ? 1 : 0.9), p.ry * (p.role === "club" ? 1 : 0.9), 0));
+    if (p.role === "frill") { c.fillStyle = SOCKET; for (const [x, y] of [[0, -p.ry * 0.45], [-p.rx * 0.3, 0.1], [0.2, p.ry * 0.45]]) { c.beginPath(); ellipsePath(c, x, y, p.rx * 0.18, p.ry * 0.12, 0); c.fill(); } }
+  } else if (p.t === "C" && (p.role === "leg" || p.role === "legFar" || p.role === "arm")) { // a long bone with knobbly ends
+    const w = (p.r1 + p.r2) * 0.24, a = Math.atan2(p.y2 - p.y1, p.x2 - p.x1), nx = -Math.sin(a), ny = Math.cos(a);
+    for (const [x, y] of [[p.x1, p.y1], [p.x2, p.y2]]) for (const s of [-1, 1]) boneFill(c, () => ellipsePath(c, x + nx * w * 0.55 * s, y + ny * w * 0.55 * s, w * 0.62, w * 0.62, 0));
+    boneLine(c, [[p.x1, p.y1], [p.x2, p.y2]], w * 1.1);
+    if (p.role !== "arm") for (const dx of [-0.6, 0.5, 1.6]) boneLine(c, [[p.x2, p.y2 + 0.3], [p.x2 + dx + 0.8, p.y2 + 0.9]], 0.45);
+  } else if (p.t === "C") { // neck, tail, beak: a row of little bones
+    const len = Math.hypot(p.x2 - p.x1, p.y2 - p.y1), n = Math.max(2, Math.round(len / (((p.r1 + p.r2) / 2) * 0.85)));
+    for (let k = 0; k <= n; k++) { const t = k / n, r = lerp(p.r1, p.r2, t) * 0.55; boneFill(c, () => ellipsePath(c, lerp(p.x1, p.x2, t), lerp(p.y1, p.y2, t), r, r * 0.9, Math.atan2(p.y2 - p.y1, p.x2 - p.x1))); }
+  } else if (p.t === "P") boneFill(c, () => platePath(c, p, -p.s * 0.05));
+  else if (p.t === "W") { boneLine(c, [[p.x1, p.y1], [p.x2, p.y2]], 0.9); boneLine(c, [[p.x2, p.y2], [p.x3, p.y3]], 0.45); boneLine(c, [[lerp(p.x1, p.x2, 0.5), lerp(p.y1, p.y2, 0.5)], [lerp(p.x3, p.x1, 0.3), lerp(p.y3, p.y1, 0.3)]], 0.4); }
+}
+function boneLineCurve(c, x0, y0, cx, cy, x1, y1, w) {
+  for (const [col, lw] of [[BONE_LINE, w + 0.5], [BONE, w]]) { c.strokeStyle = col; c.lineWidth = lw; c.beginPath(); c.moveTo(x0, y0); c.quadraticCurveTo(cx, cy, x1, y1); c.stroke(); }
+}
+
+/** One living part: the same numbers, filled with colour, posed for walking, with a face on the head. */
+function drawFlesh(c, d, p, o) {
+  if (p.role === "egg") return; // the baby's shell is drawn after it (drawEggShell)
+  const far = p.role === "legFar", accent = ["frill", "horn", "plate", "spike", "club", "beak"].includes(p.role);
+  const base = p.role === "wing" ? d.wing || d.body : accent ? d.accent : d.body, fill = o.flat || (far ? shade(base, -0.16) : base);
+  const line = o.flat ? null : shade(base, -0.45), t = o.t || 0, walk = o.walk || 0, amt = o.walkAmt || 0;
+  const pivot = (x, y, a) => { c.translate(x, y); c.rotate(a); c.translate(-x, -y); };
+  if (p.role === "leg" || p.role === "legFar") pivot(p.x1, p.y1, Math.sin(walk + (p.li % 2) * Math.PI) * 0.32 * amt);
+  if (p.role === "arm") pivot(p.x1, p.y1, Math.sin(t * 6) * 0.3 * amt);
+  if (p.role === "tail") pivot(p.x1, p.y1, Math.sin(t * 2.6) * (0.07 + 0.08 * amt));
+  if (p.role === "wing") pivot(p.x1, p.y1, Math.sin(t * 7) * 0.28 * (p.x2 < p.x1 ? 1 : -1));
+  if (p.role === "neck") pivot(p.x1, p.y1, Math.sin(walk * 2) * 0.03 * amt - (o.roar || 0) * 0.05);
+  if (["head", "horn", "frill", "beak"].includes(p.role)) c.translate(0, Math.sin(walk * 2) * 0.25 * amt - (o.roar || 0) * 0.7);
+  c.beginPath();
+  if (p.t === "E") ellipsePath(c, p.x, p.y, p.rx, p.ry, p.a);
+  else if (p.t === "C") { tubePath(c, p.x1, p.y1, p.x2, p.y2, p.r1, p.r2); if (p.role === "leg" || p.role === "legFar") { c.moveTo(p.x2 + p.r2 * 2.1, p.y2 + p.r2 * 0.35); ellipsePath(c, p.x2 + p.r2 * 0.7, p.y2 + p.r2 * 0.35, p.r2 * 1.4, p.r2 * 0.75, 0); } }
+  else if (p.t === "P") platePath(c, p);
+  else if (p.t === "W") { c.moveTo(p.x1, p.y1 - 1.2); c.quadraticCurveTo(lerp(p.x1, p.x2, 0.5), p.y2 - 2, p.x2, p.y2); c.quadraticCurveTo(lerp(p.x2, p.x3, 0.5), lerp(p.y2, p.y3, 0.5) + 2.5, p.x3, p.y3); c.quadraticCurveTo(p.x1, p.y3, p.x1, p.y1 + 1.5); c.closePath(); }
+  c.fillStyle = fill; c.fill();
+  if (line) { c.lineWidth = 0.42; c.strokeStyle = line; c.stroke(); }
+  if (o.flat) return;
+  if (p.role === "body") { // a lighter belly and a few spots
+    c.save(); c.beginPath(); ellipsePath(c, p.x, p.y, p.rx, p.ry, p.a); c.clip();
+    c.fillStyle = d.belly; c.beginPath(); ellipsePath(c, p.x + p.rx * 0.1, p.y + p.ry * 0.62, p.rx * 0.8, p.ry * 0.55, p.a); c.fill();
+    c.fillStyle = d.spots; for (const [u, v, r] of [[-0.45, -0.35, 0.16], [-0.1, -0.55, 0.12], [0.25, -0.35, 0.14], [-0.6, 0.05, 0.1]]) { c.beginPath(); ellipsePath(c, p.x + p.rx * u, p.y + p.ry * v, p.ry * r, p.ry * r, 0); c.fill(); }
+    c.restore(); c.lineWidth = 0.42; c.strokeStyle = line; c.beginPath(); ellipsePath(c, p.x, p.y, p.rx, p.ry, p.a); c.stroke();
+  }
+  if (p.role === "frill") { c.fillStyle = shade(d.accent, -0.12); for (const k of [-0.5, 0, 0.5]) { c.beginPath(); ellipsePath(c, p.x + Math.sin(p.a) * p.ry * k * 0.2 - p.rx * 0.45, p.y + p.ry * k * 0.8, 0.8, 0.8, 0); c.fill(); } }
+  if (p.role === "head") drawFace(c, p, o);
+}
+/** Round eye looking at the nearest finger, rosy cheek, a smile (an "o" while it roars). */
+function drawFace(c, p, o) {
+  const ex = p.x + p.rx * 0.3, ey = p.y - p.ry * 0.22, er = Math.min(p.rx, p.ry) * 0.3;
+  let lx = 1, ly = 0;
+  if (o.look) { const m = c.getTransform().invertSelf(), q = m.transformPoint(new DOMPoint(o.look.x * DPR, o.look.y * DPR)), dd = Math.hypot(q.x - ex, q.y - ey) || 1; lx = (q.x - ex) / dd; ly = (q.y - ey) / dd; }
+  c.fillStyle = "#fff"; c.beginPath(); ellipsePath(c, ex, ey, er, er, 0); c.fill(); c.lineWidth = 0.25; c.strokeStyle = "#5a3b2a"; c.stroke();
+  c.fillStyle = "#2b2030"; c.beginPath(); ellipsePath(c, ex + lx * er * 0.35, ey + ly * er * 0.35, er * 0.55, er * 0.55, 0); c.fill();
+  c.fillStyle = "#fff"; c.beginPath(); ellipsePath(c, ex + lx * er * 0.35 - er * 0.2, ey + ly * er * 0.35 - er * 0.22, er * 0.18, er * 0.18, 0); c.fill();
+  c.fillStyle = "#ff8fa366"; c.beginPath(); ellipsePath(c, p.x + p.rx * 0.2, p.y + p.ry * 0.32, p.ry * 0.22, p.ry * 0.15, 0); c.fill();
+  c.fillStyle = "#5a3b2a"; c.beginPath(); ellipsePath(c, p.x + p.rx * 0.82, p.y - p.ry * 0.15, 0.2, 0.15, 0); c.fill();
+  if (o.roar > 0.15) { c.fillStyle = "#c2416a"; c.beginPath(); ellipsePath(c, p.x + p.rx * 0.62, p.y + p.ry * 0.38, p.rx * 0.16 * o.roar + 0.2, p.ry * 0.26 * o.roar + 0.15, 0); c.fill(); }
+  else { c.strokeStyle = "#5a3b2a"; c.lineWidth = 0.3; c.beginPath(); c.arc(p.x + p.rx * 0.5, p.y + p.ry * 0.05, p.ry * 0.42, 0.35 * Math.PI, 0.7 * Math.PI); c.stroke(); }
+}
+/** The baby wears its shell: the bottom half around its legs and a little cap on its head. */
+function drawEggShell(c, d, o) {
+  const fill = o.flat || d.accent, line = o.flat ? null : "#c9b28a", bob = Math.sin((o.walk || 0) * 2) * 0.25 * (o.walkAmt || 0) - (o.roar || 0) * 0.7;
+  const zig = (x0, x1, y, up) => { for (let k = 0, n = 8; k <= n; k++) c.lineTo(lerp(x1, x0, k / n), y + (k % 2 ? (up ? -1 : 1) : 0)); };
+  c.beginPath(); c.moveTo(14.5, 22); c.quadraticCurveTo(14, 30.5, 23, 30.5); c.quadraticCurveTo(32, 30.5, 31.5, 22); zig(14.5, 31.5, 22, true); c.closePath();
+  c.fillStyle = fill; c.fill(); if (line) { c.lineWidth = 0.42; c.strokeStyle = line; c.stroke(); }
+  c.save(); c.translate(0, bob); c.beginPath(); c.moveTo(24.5, 6.2); c.quadraticCurveTo(25, 1.5, 29.5, 1.4); c.quadraticCurveTo(34, 1.5, 34, 6.2); zig(24.5, 34, 6.2, false); c.closePath();
+  c.fillStyle = fill; c.fill(); if (line) { c.stroke(); } c.restore();
+}
+
+/** The living dinosaur on screen (it stands up out of the pit, roars, stomps around, walks off). */
+function drawLiving(ph, now) {
+  const st = stageAt(ph, now), d = DINOS[Pit.d];
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.translate(st.x, st.y - st.hop * st.s); ctx.rotate(st.rot); ctx.scale(st.s * st.face, st.s); ctx.translate(-24, -15);
+  const look = nearestFinger(st.x, st.y), o = { t: now / 1000, walk: st.walk, walkAmt: st.walkAmt, roar: st.roar, look };
+  if (ph.name === "stand") {
+    ctx.globalAlpha = 1 - ease(ph.k); drawDino(ctx, d, "bones", { glow: () => 0.6 * (1 - ph.k), t: o.t });
+    ctx.globalAlpha = ease(ph.k);
+  }
+  drawDino(ctx, d, "alive", o);
+  ctx.globalAlpha = 1;
+}
+function nearestFinger(x, y) {
+  let best = null, bd = 1e12;
+  const consider = (sx, sy) => { const d = (sx - x) ** 2 + (sy - y) ** 2; if (d < bd) { bd = d; best = { x: sx, y: sy }; } };
+  for (const f of fingers.values()) consider(f.sx, f.sy);
+  if (hover && performance.now() - hover.at < 3000) consider(hover.sx, hover.sy);
+  for (const r of remotes.values()) for (const g of r.fingers) { const q = gpos(g, performance.now()), s = pitToScreen(q.x, q.y); consider(s.sx, s.sy); }
+  return best;
+}
+
+function drawTreasure(t, now) {
+  const hop = Math.max(0, 1 - (now - t.hop) / 500), y = t.y - Math.sin(hop * Math.PI) * 14, r = CELL * 1.05;
+  ctx.save(); ctx.translate(t.x, y); ctx.lineJoin = "round"; ctx.lineWidth = 2.5;
+  if (t.kind === "shell") {
+    ctx.fillStyle = "#ffb3c7"; ctx.strokeStyle = "#d06a8c"; ctx.beginPath(); ctx.moveTo(0, r * 0.7); ctx.arc(0, r * 0.2, r, Math.PI * 1.1, Math.PI * 1.9); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); for (let k = -2; k <= 2; k++) { ctx.moveTo(0, r * 0.65); ctx.lineTo(Math.sin(k * 0.32) * r * 0.85, r * 0.2 - Math.cos(k * 0.32) * r * 0.8); } ctx.stroke();
+  } else if (t.kind === "coin") {
+    ctx.fillStyle = "#ffd23f"; ctx.strokeStyle = "#c9971c"; ctx.beginPath(); ctx.arc(0, 0, r * 0.75, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#ffe98a"; star(ctx, 0, 0, r * 0.38, r * 0.17, 5); ctx.fill();
+  } else if (t.kind === "boot") {
+    ctx.fillStyle = "#9c6b45"; ctx.strokeStyle = "#5e3c24"; ctx.beginPath(); ctx.moveTo(-r * 0.45, -r * 0.8); ctx.lineTo(r * 0.15, -r * 0.8); ctx.lineTo(r * 0.15, r * 0.1); ctx.quadraticCurveTo(r * 0.85, r * 0.15, r * 0.85, r * 0.55); ctx.lineTo(r * 0.85, r * 0.75); ctx.lineTo(-r * 0.45, r * 0.75); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = "#e8d3b0"; ctx.beginPath(); ctx.moveTo(-r * 0.3, -r * 0.4); ctx.lineTo(0, -r * 0.4); ctx.moveTo(-r * 0.3, -r * 0.15); ctx.lineTo(0, -r * 0.15); ctx.stroke();
+  } else if (t.kind === "ammonite") {
+    ctx.fillStyle = "#f2b880"; ctx.strokeStyle = "#a86b3a"; ctx.beginPath(); ctx.arc(0, 0, r * 0.8, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); for (let a = 0; a < 14; a += 0.2) { const rr = r * 0.78 * Math.exp(-a * 0.16); ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } ctx.stroke();
+  } else {
+    ctx.fillStyle = "#8f7bff"; ctx.strokeStyle = "#5a46c9"; ctx.beginPath(); ctx.moveTo(-r * 0.7, -r * 0.2); ctx.lineTo(-r * 0.35, -r * 0.65); ctx.lineTo(r * 0.35, -r * 0.65); ctx.lineTo(r * 0.7, -r * 0.2); ctx.lineTo(0, r * 0.75); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#c9c0ff"; ctx.beginPath(); ctx.moveTo(-r * 0.3, -r * 0.55); ctx.lineTo(0, -r * 0.2); ctx.lineTo(-r * 0.5, -r * 0.2); ctx.closePath(); ctx.fill();
+  }
+  if (t.found) { const tw = (Math.sin(now / 300 + t.spin) + 1) / 2; ctx.fillStyle = `rgba(255,255,240,${0.5 + tw * 0.5})`; star(ctx, r * 0.9, -r * 0.8, 6 + tw * 4, 2, 4); ctx.fill(); }
+  ctx.restore();
+}
+function star(c, x, y, R, r, n) { c.beginPath(); for (let k = 0; k < n * 2; k++) { const a = -Math.PI / 2 + k * Math.PI / n, rr = k % 2 ? r : R; c.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); } c.closePath(); }
+function roundRect(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+
+/** Everyone's animal buddies with their little brushes: mine, the other people's, and the mole and crab. */
+function drawBuddies(now) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const r = clamp(L.s * CELL * 1.35, 15, 30), cheering = now < party.cheerUntil;
+  for (const b of buddyList(now)) {
+    const s = pitToScreen(b.x, b.y), kind = BOT_BUDDIES[b.k] || BOT_BUDDIES[0];
+    drawCritter(kind, s.sx, s.sy, r, { face: b.f || 1, dig: b.d, t: now / 1000 + b.k, hop: cheering, look: b.d ? { x: s.sx, y: s.sy } : nearestFinger(s.sx, s.sy) });
+    if (cheering && Math.random() < 0.03) heart(s.sx, s.sy - r * 2);
+  }
+  for (const [, rm] of remotes) {
+    const fade = rm.liftAt > 0 ? 1 - clamp((now - rm.liftAt - 600) / 1500, 0, 1) : 1;
+    if (fade <= 0) continue;
+    rm.fingers.forEach((g, j) => { const q = gpos(g, now), s = pitToScreen(q.x, q.y); drawCritter(PLAYER_BUDDIES[rm.k], s.sx, s.sy, j ? r * 0.8 : r, { face: 1, dig: rm.d, t: now / 1000, alpha: fade, look: { x: s.sx, y: s.sy } }); });
+  }
+  if (ATTRACT && !fingers.size) return;
+  let j = 0;
+  for (const f of fingers.values()) drawCritter(PLAYER_BUDDIES[myK], f.sx, f.sy, j++ ? r * 0.8 : r, { face: 1, dig: f.dig, t: now / 1000, look: { x: f.sx, y: f.sy } });
+  if (!fingers.size && hover && now - hover.at < 3000) drawCritter(PLAYER_BUDDIES[myK], hover.sx, hover.sy, r, { face: 1, t: now / 1000, alpha: 0.8 });
+  else if (!fingers.size && lastLift && now - lastLift.at < 1500) drawCritter(PLAYER_BUDDIES[myK], lastLift.sx, lastLift.sy, r, { face: 1, t: now / 1000, alpha: 1 - (now - lastLift.at) / 1500 });
+}
+/** One animal holding a brush; (x, y) is the brush tip. */
+function drawCritter(b, x, y, r, o) {
+  const face = o.face || 1, wig = o.dig ? Math.sin(o.t * 18) * 0.12 : 0, hop = o.hop ? Math.abs(Math.sin(o.t * 9)) * r * 0.5 : 0;
+  const hx = x - face * r * 1.05, hy = y - r * 1.55 - hop, col = b.color, line = shade(col, -0.45);
+  ctx.save(); ctx.globalAlpha = o.alpha ?? 1; ctx.lineJoin = ctx.lineCap = "round";
+  // the brush: handle from the paw to the tip, yellow bristles at the tip
+  ctx.strokeStyle = "#8a5a32"; ctx.lineWidth = r * 0.2; ctx.beginPath(); ctx.moveTo(hx + face * r * 0.5, hy + r * 1.0); ctx.lineTo(x, y - r * 0.15); ctx.stroke();
+  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.atan2(y - hy, x - hx) - Math.PI / 2 + wig);
+  ctx.fillStyle = "#ffd970"; ctx.strokeStyle = "#c79a2e"; ctx.lineWidth = 1.5; roundRect(ctx, -r * 0.36, -r * 0.3, r * 0.72, r * 0.42, r * 0.12); ctx.fill(); ctx.stroke(); ctx.restore();
+  ctx.translate(hx, hy); ctx.rotate(wig * 0.6);
+  ctx.lineWidth = Math.max(2, r * 0.11); ctx.strokeStyle = line;
+  const blob = (x0, y0, rx, ry, fill) => { ctx.beginPath(); ctx.ellipse(x0, y0, rx, ry, 0, 0, 7); ctx.fillStyle = fill; ctx.fill(); ctx.stroke(); };
+  if (b.kind === "crab") { // a round shell, two claws up, eyes on stalks
+    for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(s * r * 0.7, r * 0.1); ctx.lineTo(s * r * 1.15, -r * 0.5); ctx.stroke(); blob(s * r * 1.2, -r * 0.7, r * 0.32, r * 0.26, col); }
+    for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(s * r * 0.3, -r * 0.4); ctx.lineTo(s * r * 0.35, -r * 0.8); ctx.stroke(); }
+    blob(0, r * 0.15, r * 0.95, r * 0.7, col);
+    eyes(o, r, -r * 0.85, 0.34, true);
+    smile(r, r * 0.3);
+    ctx.restore(); return;
+  }
+  blob(0, r * 0.95, r * 0.72, r * 0.6, shade(col, -0.06)); // body
+  if (b.kind === "bunny") for (const s of [-1, 1]) { blob(s * r * 0.4, -r * 1.05, r * 0.24, r * 0.6, col); ctx.fillStyle = "#ffc2d1"; ctx.beginPath(); ctx.ellipse(s * r * 0.4, -r * 1.0, r * 0.11, r * 0.4, 0, 0, 7); ctx.fill(); }
+  if (b.kind === "fox" || b.kind === "cat") for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(s * r * 0.85, -r * 0.2); ctx.lineTo(s * r * (b.kind === "fox" ? 0.75 : 0.65), -r * (b.kind === "fox" ? 1.25 : 1.05)); ctx.lineTo(s * r * 0.2, -r * 0.75); ctx.closePath(); ctx.fillStyle = col; ctx.fill(); ctx.stroke(); }
+  if (b.kind === "bear" || b.kind === "mouse") for (const s of [-1, 1]) { const er = b.kind === "mouse" ? 0.45 : 0.3; blob(s * r * 0.72, -r * 0.72, r * er, r * er, col); ctx.fillStyle = "#ffc2d1aa"; ctx.beginPath(); ctx.arc(s * r * 0.72, -r * 0.72, r * er * 0.55, 0, 7); ctx.fill(); }
+  if (b.kind === "pig") for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(s * r * 0.4, -r * 0.8); ctx.lineTo(s * r * 0.95, -r * 0.95); ctx.lineTo(s * r * 0.8, -r * 0.35); ctx.closePath(); ctx.fillStyle = col; ctx.fill(); ctx.stroke(); }
+  if (b.kind === "frog") for (const s of [-1, 1]) blob(s * r * 0.45, -r * 0.8, r * 0.36, r * 0.34, col);
+  if (b.kind === "chick") { ctx.beginPath(); ctx.moveTo(0, -r * 0.95); ctx.quadraticCurveTo(r * 0.2, -r * 1.4, r * 0.35, -r * 1.2); ctx.stroke(); }
+  blob(0, 0, r, r * 0.95, col); // head
+  if (b.kind === "fox") { ctx.fillStyle = "#fff4e6"; ctx.beginPath(); ctx.ellipse(0, r * 0.45, r * 0.55, r * 0.4, 0, 0, 7); ctx.fill(); }
+  if (b.kind === "frog") eyes(o, r, -r * 0.8, 0.26, false); else if (b.kind === "mole") eyes(o, r, -r * 0.2, 0.12, false); else eyes(o, r, -r * 0.12, 0.24, false);
+  ctx.fillStyle = "#ff9fb066"; for (const s of [-1, 1]) { ctx.beginPath(); ctx.ellipse(s * r * 0.55, r * 0.3, r * 0.17, r * 0.11, 0, 0, 7); ctx.fill(); }
+  if (b.kind === "pig") { blob(0, r * 0.35, r * 0.34, r * 0.24, "#ffb6cf"); ctx.fillStyle = line; for (const s of [-1, 1]) { ctx.beginPath(); ctx.arc(s * r * 0.12, r * 0.35, r * 0.06, 0, 7); ctx.fill(); } }
+  else if (b.kind === "chick") { ctx.fillStyle = "#ff9e3d"; ctx.beginPath(); ctx.moveTo(-r * 0.18, r * 0.22); ctx.lineTo(r * 0.18, r * 0.22); ctx.lineTo(0, r * 0.48); ctx.closePath(); ctx.fill(); }
+  else if (b.kind === "mole") { blob(0, r * 0.28, r * 0.28, r * 0.2, "#ff9fb8"); smile(r, r * 0.5); }
+  else { ctx.fillStyle = line; ctx.beginPath(); ctx.ellipse(0, r * 0.22, r * 0.12, r * 0.08, 0, 0, 7); ctx.fill(); smile(r, r * 0.3); }
+  if (b.kind === "cat") { ctx.lineWidth = 1.2; ctx.beginPath(); for (const s of [-1, 1]) for (const k of [-0.08, 0.08]) { ctx.moveTo(s * r * 0.25, r * 0.28 + k * r); ctx.lineTo(s * r * 0.8, r * 0.22 + k * r * 2); } ctx.stroke(); }
+  ctx.restore();
+}
+function eyes(o, r, y, er, stalks) {
+  for (const s of [-1, 1]) {
+    const ex = s * r * (stalks ? 0.38 : 0.34), R = r * er;
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(ex, y, R, 0, 7); ctx.fill(); ctx.lineWidth = Math.max(1.2, r * 0.06); ctx.stroke();
+    let lx = 0, ly = 0.3;
+    if (o.look) { const m = ctx.getTransform().invertSelf(), q = m.transformPoint(new DOMPoint(o.look.x * DPR, o.look.y * DPR)), d = Math.hypot(q.x - ex, q.y - y) || 1; lx = (q.x - ex) / d; ly = (q.y - y) / d; }
+    ctx.fillStyle = "#2b2030"; ctx.beginPath(); ctx.arc(ex + lx * R * 0.4, y + ly * R * 0.4, R * 0.55, 0, 7); ctx.fill();
+  }
+}
+function smile(r, y) { ctx.lineWidth = Math.max(1.5, r * 0.08); ctx.beginPath(); ctx.arc(0, y - r * 0.12, r * 0.22, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke(); }
+
+/** The picture meter: the dinosaur's silhouette fills with colour from the bottom as its bones show. */
+const meter = { shown: 0, wob: -1e9 };
+function drawMeter(now, dt, ph) {
+  if (!Pit || ATTRACT && L.meter.w < 40) return;
+  const m = L.meter, d = DINOS[Pit.d], want = ph ? 1 : clamp(coverage(view, Pit.d) / CONFIG.revealAt, 0, 1);
+  meter.shown += (want - meter.shown) * Math.min(1, dt * 4);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  roundRect(ctx, m.x, m.y, m.w, m.h, 14); ctx.fillStyle = "#fffaf0d8"; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = "#e3c99c"; ctx.stroke();
+  const wob = Math.max(0, 1 - (now - meter.wob) / 600), pop = ph && ph.name !== "blow" ? 1 + 0.08 * Math.sin(now / 160) : 1;
+  const s = Math.min((m.w - 14) / 48, (m.h - 12) / 31) * pop;
+  ctx.translate(m.x + m.w / 2, m.y + m.h / 2); ctx.rotate(Math.sin(now / 60) * 0.08 * wob); ctx.scale(s, s); ctx.translate(-24, -15.5);
+  drawDino(ctx, d, "alive", { flat: "#d9c7a6" });
+  ctx.save(); ctx.beginPath(); ctx.rect(-2, 31 - 32 * meter.shown, 52, 32 * meter.shown + 2); ctx.clip();
+  drawDino(ctx, d, "alive", { t: now / 1000 });
+  ctx.restore();
+}
+
+/** A drawn hand rubbing the sand over a bone: at the start, and after a while with no touch. */
+const hint = { target: null, next: 0 };
+function drawHint(now, ph) {
+  if (ATTRACT || ph || slideK(now) < 1 || !Pit) return;
+  const idle = now - lastInput;
+  if (hadInput && idle < CONFIG.hintIdleMs) return;
+  if (now > hint.next || !hint.target || view[hint.target.i]) {
+    hint.next = now + 1500;
+    let best = null, bd = 1e12;
+    for (const i of boneCells(Pit.d).list) if (!view[i] && sandAround(view, i) > 18) { const d = (cellX(i) - PW / 2) ** 2 + (cellY(i) - PH / 2) ** 2; if (d < bd) { bd = d; best = i; } }
+    hint.target = best === null ? null : { i: best, ...pitToScreen(cellX(best), cellY(best)) };
+  }
+  if (!hint.target) return;
+  const t = now / 1000, a = clamp(((hadInput ? idle - CONFIG.hintIdleMs : now - startAt - 400)) / 400, 0, 1), sw = Math.sin(t * 4) * L.s * CELL * 2.2;
+  const x = hint.target.sx + sw, y = hint.target.sy + Math.cos(t * 8) * 4, r = clamp(L.s * CELL * 1.7, 22, 40);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.globalAlpha = a;
+  ctx.fillStyle = "#ffffff99"; for (let k = -3; k <= 3; k++) { ctx.beginPath(); ctx.arc(hint.target.sx + k * L.s * CELL * 0.75, hint.target.sy + 4, 3.5, 0, 7); ctx.fill(); }
+  ctx.lineJoin = ctx.lineCap = "round"; ctx.strokeStyle = "#7a5a44"; ctx.lineWidth = 3; ctx.fillStyle = "#ffe3c8";
+  ctx.beginPath(); ctx.moveTo(x - r * 0.18, y); ctx.lineTo(x - r * 0.18, y + r * 1.3); ctx.lineTo(x + r * 0.18, y + r * 1.3); ctx.lineTo(x + r * 0.18, y); ctx.arc(x, y, r * 0.18, 0, Math.PI, true); ctx.closePath(); ctx.fill(); ctx.stroke(); // the finger
+  ctx.beginPath(); ctx.ellipse(x - r * 0.45, y + r * 1.45, r * 0.18, r * 0.36, -0.5, 0, 7); ctx.fill(); ctx.stroke(); // the thumb
+  roundRect(ctx, x - r * 0.35, y + r * 1.05, r * 1.2, r * 1.05, r * 0.4); ctx.fill(); ctx.stroke(); // the hand
+  ctx.beginPath(); for (const k of [0.38, 0.7]) { ctx.moveTo(x + r * k, y + r * 1.1); ctx.lineTo(x + r * k, y + r * 1.35); } ctx.stroke(); // curled fingers
+  ctx.globalAlpha = 1;
+}
+
+// Particles: pit-space (dust puffs, sparkles) and screen-space (confetti, hearts, notes, touch sparkles).
+const pitParts = [], screenParts = [];
+function puff(x, y, windy) {
+  if (pitParts.length > 260) return;
+  pitParts.push({ kind: "puff", x, y, vx: windy ? rand(60, 160) : rand(-25, 25), vy: rand(-40, -10), r: rand(7, 14), life: 0, max: rand(0.5, 0.9), col: Math.random() < 0.5 ? "#f6dcaa" : "#e9c48a" });
+}
+function sparkleAt(list, x, y, n, size) { for (let k = 0; k < n && list.length < 320; k++) { const a = rand(0, 7), v = rand(30, 90); list.push({ kind: "star", x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: size * rand(0.6, 1.1), life: 0, max: rand(0.5, 0.9), col: ["#fff6b0", "#ffffff", "#ffd1e8"][k % 3] }); } }
+const spark = (x, y) => sparkleAt(screenParts, x, y, 1, 7);
+function heart(x, y) { if (screenParts.length < 320) screenParts.push({ kind: "heart", x: x + rand(-10, 10), y, vx: rand(-10, 10), vy: -40, r: 8, life: 0, max: 1.2, col: "#ff7aa2" }); }
+function note(x, y) { if (screenParts.length < 320) screenParts.push({ kind: "note", x, y, vx: rand(20, 50), vy: rand(-60, -30), r: 9, life: 0, max: 1.1, col: ["#ff8fab", "#8bd3ff", "#ffd166"][Math.floor(Math.random() * 3)] }); }
+function confettiBurst(n) { for (let k = 0; k < n && screenParts.length < 320; k++) screenParts.push({ kind: "conf", x: rand(0, W), y: rand(-40, -5), vx: rand(-20, 20), vy: rand(50, 110), r: rand(5, 8), life: 0, max: rand(3, 5), rot: rand(0, 6), col: ["#ff8fab", "#ffd166", "#8bd3ff", "#a0e7a0", "#c3a6ff", "#ffb38a"][Math.floor(Math.random() * 6)] }); }
+function stepParticles(dt) {
+  for (const list of [pitParts, screenParts]) for (let i = list.length - 1; i >= 0; i--) {
+    const p = list[i]; p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.kind === "conf") { p.rot += dt * 3; p.x += Math.sin(p.life * 3 + p.rot) * 20 * dt; }
+    if (p.kind === "puff") { p.r += dt * 14; p.vy *= 0.97; }
+    if (p.life > p.max || p.y > H + 40) list.splice(i, 1);
+  }
+}
+function drawParticles(list) {
+  for (const p of list) {
+    const k = p.life / p.max, a = p.kind === "conf" ? Math.min(1, (1 - k) * 3) : Math.sin(Math.min(1, k * 1.2) * Math.PI) * (p.kind === "puff" ? 0.5 : 1);
+    ctx.globalAlpha = clamp(a, 0, 1); ctx.fillStyle = p.col;
+    if (p.kind === "puff") { ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill(); }
+    else if (p.kind === "star") { star(ctx, p.x, p.y, p.r, p.r * 0.4, 4); ctx.fill(); }
+    else if (p.kind === "conf") { ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot); ctx.fillRect(-p.r / 2, -p.r / 3, p.r, p.r * 0.66); ctx.restore(); }
+    else if (p.kind === "heart") { const r = p.r; ctx.beginPath(); ctx.moveTo(p.x, p.y + r * 0.9); ctx.bezierCurveTo(p.x - r * 1.4, p.y - r * 0.2, p.x - r * 0.6, p.y - r * 1.2, p.x, p.y - r * 0.4); ctx.bezierCurveTo(p.x + r * 0.6, p.y - r * 1.2, p.x + r * 1.4, p.y - r * 0.2, p.x, p.y + r * 0.9); ctx.fill(); }
+    else if (p.kind === "note") { ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r * 0.6, p.r * 0.45, -0.4, 0, 7); ctx.fill(); ctx.fillRect(p.x + p.r * 0.4, p.y - p.r * 1.6, p.r * 0.2, p.r * 1.6); }
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── HUD ─────────────────────────────────────────────────────────────────────────────
+let dropped = false;
+function hud() {
+  const el = document.getElementById("net");
+  if (ATTRACT) { el.textContent = ""; return; }
+  const n = livePlayers().length;
+  el.textContent = net.offline ? "Offline: playing with bots" : dropped ? "Reconnecting…" : `Online · ${n} player${n === 1 ? "" : "s"}${isHost() ? " · you run the buddies" : ""}`;
+}
+
+// ── INPUT ───────────────────────────────────────────────────────────────────────────
+// Every pointerId works on its own: two fingers dig two trails, a palm digs a patch.
+let lastInput = 0, hadInput = false, startAt = 0;
+const slackPx = 36; // a finger this far outside the pit still digs its edge
+function inPitSlack(p) { const s = slackPx / L.s; return p.x > -s && p.y > -s && p.x < PW + s && p.y < PH + s; }
+const clampPit = (p) => ({ x: clamp(p.x, 0, PW - 0.01), y: clamp(p.y, 0, PH - 0.01) });
+cv.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  unlockAudio();
+  const now = performance.now(); lastInput = now; hadInput = true;
+  try { cv.setPointerCapture(e.pointerId); } catch {}
+  if (fingers.size >= 6) return;
+  const f = { x: 0, y: 0, sx: e.clientX, sy: e.clientY, dig: false, type: e.pointerType };
+  fingers.set(e.pointerId, f); hover = null;
+  const ph = partyNow();
+  if (ph && ph.name !== "blow" && ph.name !== "glow" && ph.name !== "rattle") { // touching the living dinosaur makes it giggle
+    const st = stageAt(ph, now);
+    if (Math.abs(e.clientX - st.x) < 26 * st.s && Math.abs(e.clientY - st.y) < 16 * st.s) { sfx.giggle(); for (let k = 0; k < 6; k++) heart(e.clientX, e.clientY); return; }
+  }
+  const m = L.meter;
+  if (e.clientX > m.x && e.clientX < m.x + m.w && e.clientY > m.y && e.clientY < m.y + m.h) { meter.wob = now; sfx.glow(Math.floor(Math.random() * 5)); sparkleAt(screenParts, e.clientX, e.clientY, 5, 7); return; }
+  const p = toPit(e.clientX, e.clientY);
+  if (Pit && slideK(now) >= 1 && inPitSlack(p)) {
+    const q = clampPit(p); f.x = q.x; f.y = q.y; f.dig = true;
+    for (const t of Pit.treasures) if (t.found && Math.hypot(t.x - q.x, t.y - q.y) < CELL * 1.8) { t.hop = now; sfx.chime(); sparkleAt(pitParts, t.x, t.y, 6, 9); }
+    brushAt(q.x, q.y, CONFIG.tapBrush * CELL); strokeLen += CELL * 3;
+  } else { sparkleAt(screenParts, e.clientX, e.clientY, 5, 7); sfx.tick(); }
+});
+cv.addEventListener("pointermove", (e) => {
+  const f = fingers.get(e.pointerId);
+  if (!f) { if (e.pointerType === "mouse") { const p = clampPit(toPit(e.clientX, e.clientY)); hover = { ...p, sx: e.clientX, sy: e.clientY, at: performance.now() }; } return; }
+  const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || []; // every point of a fast stroke
+  for (const ev of evs.length ? evs : [e]) moveFinger(f, ev.clientX, ev.clientY);
+});
+function moveFinger(f, sx, sy) {
+  const now = performance.now(), p = toPit(sx, sy);
+  f.sx = sx; f.sy = sy; lastInput = now;
+  if (!Pit || slideK(now) < 1 || !inPitSlack(p)) { f.dig = false; return; }
+  const q = clampPit(p);
+  if (f.dig) strokeDig(f.x, f.y, q.x, q.y, CONFIG.brush * CELL); else brushAt(q.x, q.y, CONFIG.brush * CELL);
+  f.x = q.x; f.y = q.y; f.dig = true;
+}
+function liftFinger(e) { const f = fingers.get(e.pointerId); if (!f) return; fingers.delete(e.pointerId); lastLift = { sx: f.sx, sy: f.sy, at: performance.now() }; }
+for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) cv.addEventListener(ev, liftFinger);
+addEventListener("pointerup", liftFinger);
+addEventListener("blur", () => { for (const [id] of fingers) if (id !== "auto") fingers.delete(id); hover = null; }); // nothing stays held after the tab loses focus
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+/** For tests and tuning: a summary of the game right now. */
+function game() {
+  const p = curPit(), ph = partyNow();
+  return { id: p && p.id, d: p && p.d, cov: Pit ? +coverage(view, Pit.d).toFixed(3) : 0, party: ph ? ph.name : "", host: isHost(), bots: buddyList(performance.now()).length, sent: digNet.sent };
+}
+
+// ── MAIN LOOP ───────────────────────────────────────────────────────────────────────
+let last = performance.now(), lastHb = 0, lastHud = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t0 = performance.now(); // not `now`: the first frame after a freeze can be stamped from before it ended
+  if (frameAt && t0 - frameAt > 1000) { wokeAt = t0; host.on = false; } // woke from a stall: drop my host copy, adopt state again (see isHost)
+  frameAt = t0;
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
+  if (t0 - lastHb > 1000) { lastHb = t0; net.me.set("hb", Date.now()); fixBuddy(); }
+  if (isHost()) hostTick(dt, t0); else host.on = false;
+  const p = curPit();
+  if (p && typeof p.id === "number" && (!Pit || Pit.id !== p.id)) enterPit(p, t0);
+  if (Pit) { readSharedSand(); computeView(); }
+  if (ATTRACT) autopilot(dt, t0);
+  setSwish(Math.min(0.35, strokeLen / Math.max(dt, 0.016) / 2600)); strokeLen = 0;
+  flushDigs(t0); publishFingers(t0);
+  updateRemotes(t0);
+  if (Pit) {
+    partyEvents(t0);
+    for (const t of Pit.treasures) if (!t.found && uncovered(t)) { t.found = true; t.hop = t0; sfx.chime(); sparkleAt(pitParts, t.x, t.y, 10, 10); say(t.say); cheer(t0); }
+    syncSandPicture(dt);
+  }
+  stepParticles(dt);
+  draw(t0, dt);
+  if (t0 - lastHud > 250) { lastHud = t0; hud(); }
+}
+
+(async function start() {
+  fit();
+  net = await connect();
+  net.onState((st) => { S = st; });
+  net.on("dig", (msg, from) => { if (!isHost()) return; if (!host.on) adoptHost(); applyDig(from, msg); });
+  net.onDisconnect(() => { dropped = true; document.getElementById("net").textContent = "Reconnecting…"; });
+  net.onReconnect(() => { dropped = false; });
+  const taken = new Set([...Object.entries(S.entities.players || {}).filter(([id]) => id !== net.sessionId).map(([, p]) => Number(p.k))]);
+  myK = Math.max(0, PLAYER_BUDDIES.findIndex((_, i) => !taken.has(i)));
+  net.me.set({ k: myK, hb: Date.now() });
+  startAt = performance.now();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

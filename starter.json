@@ -1,0 +1,20 @@
+{
+  "name": "Dino Dig",
+  "genre": "kids",
+  "dim": "2D",
+  "mode": "Co-op",
+  "players": "1–6",
+  "hook": "Brush away the sand and wake up a dinosaur.",
+  "how": "Your child rubs the sand with a finger to uncover dinosaur bones and little treasures; when the bones show, the skeleton comes alive, roars a little song and stomps off, and a new pit slides in. No reading needed, and nobody can lose.",
+  "controls": "Rub or tap with one finger (or several); the mouse works too",
+  "uses": [
+    ["Bots", "A mole and a crab brush slowly and leave the fun to your child."],
+    ["Live sync", "You see each other's fingers as animal buddies, and the sand they brush away, at once."],
+    ["Host-run rounds", "One player's browser keeps the sand and the dinosaur; if it leaves, the next takes over."]
+  ],
+  "ideas": [
+    "Make it a beach where you dig up pirate treasure instead",
+    "Add a purple dinosaur with spots, my child's favourite",
+    "Make the dinosaur dance longer before it walks off"
+  ]
+}
